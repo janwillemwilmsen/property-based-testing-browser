@@ -2,6 +2,22 @@
 
 Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension).
 
+Heggel : It provides a core library, libhegel, that implements the property-based testing engine, and frontends that use that library to provide high quality and idiomatic property-based testing libraries for a variety of languages.
+https://github.com/hegeldev/hegel 
+https://github.com/hegeldev/hegel/tree/main/frontends/typescript
+https://github.com/hegeldev/hegel/blob/main/AGENTS.md
+
+
+Bombadil: Property-based testing for web and terminal UIs, autonomously exploring and validating correctness properties, finding harder bugs earlier.
+https://antithesishq.github.io/bombadil/
+https://github.com/antithesishq/bombadil
+
+Eve: see below
+
+Agent-browser: see below
+
+
+
 ## 1. What we are building
 
 A local web app where you:
