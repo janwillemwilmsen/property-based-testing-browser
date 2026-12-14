@@ -1,6 +1,25 @@
 # Plan: property-based website testing with Bombadil, driven by an Eve chat agent
 
-Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension).
+## Status of the proof of concept (2026-12-14)
+
+Bombadil in this tree is **0.8.1**. The first working slice is a Next.js app at the repo root (not `apps/web` yet) that runs on Linux without Docker.
+
+Shipped:
+
+- Projects, URLs, and one Bombadil spec per script, stored in SQLite via `better-sqlite3` (`data/app.db`). Drizzle is not wired up.
+- A chat panel. It inspects the page in a Chrome the app starts (`CHROME_DEBUG_PORT`, default 9333), then writes a spec. Drafting follows the **Hegel skill** ([hegeldev/hegel-skill](https://github.com/hegeldev/hegel-skill)): ground each property in something observed, pin values when the page has no same-host link to another path, and include a reject check. The scripts are Bombadil, not `@hegeldev/hegel`. “heggel” in the original note is this Hegel skill. The library repo linked below is the engine; the skill is the agent guidance.
+- If `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is set, that model drafts the spec. Otherwise a local generator does, and the reply says so.
+- Runs call `bombadil browser test --headless --no-sandbox` (Bombadil starts Chrome). The page shows the log and JPEG frames from that Chrome’s DevTools port. Results come from `bombadil trace --json --screenshots`. Reproduce uses `--reproduce` on the saved trace and the spec snapshot from that run.
+
+Not shipped, on purpose, so the slice could actually run here:
+
+- Eve. The plan’s scaffold wants Node >= 24. This environment is Node 22, and the product requirement allows a stub when no model key is configured.
+- The Docker runner and agent-browser. Linux can run the binary directly. `test-external` against a Chrome we had already started failed immediately with `no actions available` on Chrome 157. A viewport of 1280×800 failed the same way; 1024×768 works.
+- Per-property modules, the spec compiler, tags, shrink, fuzz, cookies/headers, approval gates, and Drizzle migrations. Editing a script overwrites it; each run stores the source it actually executed.
+
+Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink. Docker only matters again if Windows has to be a target.
+
+Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension). The proof of concept above uses Bombadil 0.8.1.
 
 Heggel : It provides a core library, libhegel, that implements the property-based testing engine, and frontends that use that library to provide high quality and idiomatic property-based testing libraries for a variety of languages.
 https://github.com/hegeldev/hegel 
