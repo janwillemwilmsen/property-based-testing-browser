@@ -1,19 +1,33 @@
 {
   "name": "property-based-testing-browser",
-  "version": "1.0.0",
-  "description": "��#\u0000 \u0000p\u0000r\u0000o\u0000p\u0000e\u0000r\u0000t\u0000y\u0000-\u0000b\u0000a\u0000s\u0000e\u0000d\u0000-\u0000t\u0000e\u0000s\u0000t\u0000i\u0000n\u0000g\u0000-\u0000b\u0000r\u0000o\u0000w\u0000s\u0000e\u0000r\u0000\r\u0000 \u0000",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs"
-  },
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local workbench for property-based website testing with Bombadil",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "next dev -H 127.0.0.1 -p 3000",
+    "build": "next build",
+    "start": "next start -H 127.0.0.1 -p 3000",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck:specs": "tsc -p specs/tsconfig.json"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@antithesishq/bombadil": "0.8.1",
+    "@fontsource/fraunces": "^5.2.5",
+    "@fontsource/inter": "^5.2.5",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "better-sqlite3": "^11.9.1",
+    "next": "^15.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
   "devDependencies": {
-    "@antithesishq/bombadil": "^0.8.0",
-    "typescript": "^7.0.2"
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "typescript": "~5.9.2"
   }
 }

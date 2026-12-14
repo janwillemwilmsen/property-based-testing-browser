@@ -1,0 +1,18 @@
+services:
+  bench:
+    build: .
+    platform: linux/amd64
+    ports:
+      - "3000:3000"
+      - "1073:1073"
+    volumes:
+      - bench-data:/app/data
+    environment:
+      CHROME: /usr/bin/google-chrome-stable
+      CHROME_DEBUG_PORT: "9333"
+      BOMBADIL_INSPECT_PORT: "1073"
+    shm_size: "1gb"
+    init: true
+
+volumes:
+  bench-data:
