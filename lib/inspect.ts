@@ -1,3 +1,4 @@
+import { cookiePair, detectWaf, type AccessSettings } from "./access";
 import type { PageFacts } from "./types";
 import { debuggerBase } from "./cdp";
 import { CdpPage } from "./cdp";
@@ -110,20 +111,43 @@ export function factsFromHtml(url: string, html: string, note: string): PageFact
   };
 }
 
-async function inspectWithFetch(url: string, note: string): Promise<PageFacts> {
+function applyBlock(facts: PageFacts, input: { status?: number; server?: string; cache?: string }): PageFacts {
+  const blocked = detectWaf({
+    status: input.status,
+    title: facts.title,
+    body: `${facts.bodySample}\n${facts.note}`,
+    server: input.server,
+    cache: input.cache,
+  });
+  if (!blocked) return facts;
+  facts.note = [facts.note, blocked].filter(Boolean).join(" ");
+  facts.blocked = true;
+  return facts;
+}
+
+async function inspectWithFetch(url: string, note: string, access: AccessSettings): Promise<PageFacts> {
+  const headers: Record<string, string> = {
+    "user-agent": "Bench/0.1 (Bombadil property workbench)",
+    accept: "text/html,application/xhtml+xml",
+  };
+  for (const header of access.headers) headers[header.name] = header.value;
+  if (access.cookies.length) {
+    headers.cookie = access.cookies.map((cookie) => cookie.split(";")[0].trim()).join("; ");
+  }
   const response = await fetch(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(12_000),
-    headers: {
-      "user-agent": "Bench/0.1 (Bombadil property workbench)",
-      accept: "text/html,application/xhtml+xml",
-    },
+    headers,
   });
   const html = (await response.text()).slice(0, 1_500_000);
   const facts = factsFromHtml(response.url || url, html, note);
   facts.finalUrl = response.url || url;
   if (!response.ok) facts.note = `${note} Fetch returned HTTP ${response.status}.`.trim();
-  return facts;
+  return applyBlock(facts, {
+    status: response.status,
+    server: response.headers.get("server") ?? "",
+    cache: response.headers.get("x-cache") ?? "",
+  });
 }
 
 async function openTarget(url: string): Promise<{ id: string; webSocketDebuggerUrl: string }> {
@@ -142,14 +166,29 @@ async function openTarget(url: string): Promise<{ id: string; webSocketDebuggerU
   return { id: body.id, webSocketDebuggerUrl: body.webSocketDebuggerUrl };
 }
 
-async function inspectWithChrome(url: string): Promise<PageFacts> {
+async function inspectWithChrome(url: string, access: AccessSettings): Promise<PageFacts> {
   await ensureChrome();
-  const target = await openTarget(url);
+  const target = await openTarget("about:blank");
   const page = new CdpPage();
   try {
     await page.connect(target.webSocketDebuggerUrl);
     await page.send("Page.enable");
+    await page.send("Network.enable");
     await page.send("Runtime.enable");
+    if (access.headers.length) {
+      const extra: Record<string, string> = {};
+      for (const header of access.headers) extra[header.name] = header.value;
+      await page.send("Network.setExtraHTTPHeaders", { headers: extra });
+    }
+    for (const cookie of access.cookies) {
+      const parsed = cookiePair(cookie);
+      await page.send("Network.setCookie", {
+        name: parsed.name,
+        value: parsed.value,
+        url,
+      });
+    }
+    await page.send("Page.navigate", { url });
     const deadline = Date.now() + 12_000;
     while (Date.now() < deadline) {
       const ready = (await page.send("Runtime.evaluate", {
@@ -168,7 +207,7 @@ async function inspectWithChrome(url: string): Promise<PageFacts> {
       throw new Error(evaluated.exceptionDetails.text || "Page inspection failed");
     }
     const value = evaluated.result?.value ?? {};
-    return {
+    const facts: PageFacts = {
       url,
       finalUrl: String(value.finalUrl || url),
       title: String(value.title || ""),
@@ -185,22 +224,25 @@ async function inspectWithChrome(url: string): Promise<PageFacts> {
       inspectedVia: "chrome",
       note: "",
     };
+    return applyBlock(facts, {});
   } finally {
     page.close();
     await fetch(`${debuggerBase()}/json/close/${target.id}`).catch(() => undefined);
   }
 }
 
-export async function inspectUrl(url: string): Promise<PageFacts> {
+const emptyAccess: AccessSettings = { headers: [], cookies: [], headless: true };
+
+export async function inspectUrl(url: string, access: AccessSettings = emptyAccess): Promise<PageFacts> {
   if (hasActiveRun()) {
-    return inspectWithFetch(url, "Chrome was busy with a run, so this pass used a plain HTTP fetch.");
+    return inspectWithFetch(url, "Chrome was busy with a run, so this pass used a plain HTTP fetch.", access);
   }
   try {
-    return await inspectWithChrome(url);
+    return await inspectWithChrome(url, access);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "Chrome inspection failed";
     try {
-      return await inspectWithFetch(url, `Chrome inspection failed (${reason}). Fell back to a plain HTTP fetch.`);
+      return await inspectWithFetch(url, `Chrome inspection failed (${reason}). Fell back to a plain HTTP fetch.`, access);
     } catch (fetchError) {
       const fetchReason = fetchError instanceof Error ? fetchError.message : "fetch failed";
       return emptyFacts(url, `Could not inspect the page. Chrome: ${reason}. Fetch: ${fetchReason}.`);

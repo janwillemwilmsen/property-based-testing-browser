@@ -24,6 +24,10 @@ export default function Workspace({ projectId }: { projectId: string }) {
   const [loadedId, setLoadedId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState("");
   const [timeLimit, setTimeLimit] = useState("20s");
+  const [headless, setHeadless] = useState(true);
+  const [headerRows, setHeaderRows] = useState<{ name: string; value: string; secret: boolean; hint: string }[]>([]);
+  const [cookieRows, setCookieRows] = useState<{ hint: string; value: string }[]>([]);
+  const [accessLoaded, setAccessLoaded] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
 
   async function load(selectScript?: string) {
@@ -55,8 +59,44 @@ export default function Workspace({ projectId }: { projectId: string }) {
     setCode(selected.code);
   }
   if (!selectedId && data?.scripts[0]) setSelectedId(data.scripts[0].id);
+  if (data && data.project.id !== accessLoaded) {
+    const headers = data.project.headers as { name: string; value: string; secret?: boolean }[];
+    setAccessLoaded(data.project.id);
+    setHeadless(data.project.headless !== false);
+    setHeaderRows(headers.map((header) => ({
+      name: header.name,
+      value: header.secret ? "" : header.value,
+      secret: Boolean(header.secret),
+      hint: header.value,
+    })));
+    setCookieRows((data.project.cookies ?? []).map((hint) => ({ hint, value: "" })));
+  }
   const targetOk = data?.targets.some((target) => target.id === targetId) ?? false;
   if (data && data.targets.length && !targetOk) setTargetId(data.targets[data.targets.length - 1].id);
+
+  async function saveAccess() {
+    setError("");
+    const response = await fetch(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        headless,
+        headers: headerRows.filter((row) => row.name.trim()).map((row) => (
+          row.secret && !row.value ? { name: row.name, keep: true } : { name: row.name, value: row.value }
+        )),
+        cookies: cookieRows.map((row, index) => (
+          row.value.trim() ? { value: row.value } : row.hint ? { keep: true, index } : { value: "" }
+        )),
+      }),
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      setError(body.error ?? "Could not save access settings");
+      return;
+    }
+    setAccessLoaded("");
+    await load();
+  }
 
   async function addUrl(event: React.FormEvent) {
     event.preventDefault();
@@ -146,7 +186,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
     const response = await fetch(`/api/projects/${projectId}/runs`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ targetId, scriptId: selected.id, timeLimit, mode: "test" }),
+      body: JSON.stringify({ targetId, scriptId: selected.id, timeLimit, mode: "test", headless }),
     });
     const body = await response.json();
     if (!response.ok) {
@@ -219,6 +259,25 @@ export default function Workspace({ projectId }: { projectId: string }) {
             <button className="btn" type="submit">Save URL</button>
           </form>
 
+          <h2>Access</h2>
+          <p className="hint">{`The best fix for a CloudFront or WAF block is a rule from the site owner that allows a secret header. Otherwise paste an aws-waf-token cookie from a real browser. That cookie expires.`}</p>
+          <label className="check">
+            <input type="checkbox" checked={headless} onChange={(event) => setHeadless(event.target.checked)} />
+            Headless
+          </label>
+          {headerRows.map((row, index) => (
+            <div className="row" key={`h-${index}`}>
+              <input value={row.name} aria-label="Header name" onChange={(event) => setHeaderRows((rows) => rows.map((item, i) => i === index ? { ...item, name: event.target.value } : item))} placeholder="Header" />
+              <input type={row.secret ? "password" : "text"} value={row.value} placeholder={row.hint || "value"} aria-label="Header value" onChange={(event) => setHeaderRows((rows) => rows.map((item, i) => i === index ? { ...item, value: event.target.value, secret: false } : item))} />
+            </div>
+          ))}
+          <button className="btn" type="button" onClick={() => setHeaderRows((rows) => [...rows, { name: "", value: "", secret: false, hint: "" }])}>Add header</button>
+          {cookieRows.map((row, index) => (
+            <input key={`c-${index}`} type="password" value={row.value} placeholder={row.hint || "name=value"} aria-label="Cookie" onChange={(event) => setCookieRows((rows) => rows.map((item, i) => i === index ? { ...item, value: event.target.value } : item))} />
+          ))}
+          <button className="btn" type="button" onClick={() => setCookieRows((rows) => [...rows, { hint: "", value: "" }])}>Add cookie</button>
+          <button className="btn" type="button" onClick={() => void saveAccess()}>Save access</button>
+
           <h2>Scripts</h2>
           <div className="list">
             {data.scripts.map((script) => (
@@ -272,6 +331,9 @@ export default function Workspace({ projectId }: { projectId: string }) {
               return (
                 <div key={item.id} className={item.role === "user" ? "bubble user" : "bubble assistant"}>
                   {item.content}
+                  {item.skills?.length ? (
+                    <p className="meta">Skills: {item.skills.join(", ")}</p>
+                  ) : null}
                   {script ? (
                     <div className="script-card">
                       <h3>{script.title}</h3>

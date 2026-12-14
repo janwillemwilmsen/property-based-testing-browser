@@ -51,6 +51,8 @@ A hand-written spec for essent.nl still lives at `specs/essent.ts`. It is not lo
 | `CHROME` | no | first Chrome/Chromium binary found | Browser Bombadil launches, and the browser used to inspect a page before drafting. |
 | `CHROME_DEBUG_PORT` | no | `9333` | DevTools port for the inspection Chrome. Bombadil’s own Chrome uses a port it chooses; the app attaches to that for the live view. |
 | `BOMBADIL_INSPECT_PORT` | no | `1073` | Port for `bombadil browser inspect`. The run page embeds `http://<the-page-host>:<port>/`. |
+| `BENCH_XVFB_DISPLAY` | no | `:99` | X display the app starts for headed Chrome when no display is trusted. |
+| `BENCH_TRUST_DISPLAY` | no | unset | Set to `1` to use the existing `DISPLAY` instead of starting Xvfb. |
 
 Settings (the page linked from the header) is the place to pick the active provider and paste a key. Keys are stored in `data/app.db`. The browser only ever receives a masked hint (`••••` plus the last four characters, and only when the key is at least 8 characters). An empty key field on save keeps the stored key. Environment variables are used when that provider has no saved key. Choosing “Local generator” ignores the environment and drafts without a model.
 
@@ -62,9 +64,11 @@ With nothing configured, the chat still inspects the page and saves a spec from 
 
 - Projects, saved URLs, and Bombadil specs in SQLite (`data/app.db`, gitignored).
 - Chat that inspects the page in Chrome (or with a plain HTTP fetch if Chrome is busy) and saves a spec you can edit, accept, or reject.
-- A run starts `bombadil browser test --headless --no-sandbox` against the saved URL and the saved spec. The log streams into the page. While the run is going, the app polls Chrome’s DevTools port and shows JPEG frames.
+- A run starts `bombadil browser test --no-sandbox` against the saved URL and the saved spec. Headless is the default (`--headless`). Uncheck Headless to omit that flag and pass `--chrome-variant full`. The log streams into the page. While the run is going, the app polls Chrome’s DevTools port and shows JPEG frames. Live view works in both modes.
+- Extra HTTP headers (`Name=value`) and cookies (`name=value` or a full `Set-Cookie` line) are stored per project and passed as `--header` and `--cookie`, including on reproduce. Page inspection sends the same values, both through Chrome DevTools and through the fetch fallback. Secret-looking header values and every cookie are masked in the UI and in the logged command.
 - After the run, `bombadil trace --json` fills in states, screenshots, and violations. Exit code 2 is “violations found”, not a crash.
-- Reproduce reruns Bombadil with `--reproduce` on that trace and the same spec snapshot.
+- Reproduce reruns Bombadil with `--reproduce` on that trace and the same spec snapshot, including the headers, cookies, and headless choice from that run.
+- A Skills page lists the vendored Bombadil skills. Each reply names the skills that were added to the prompt. The local generator still writes a spec when no model is configured, and says the skill files were not sent to a model.
 - **Bombadil Inspect** (`bombadil browser inspect --port 1073 --no-open <trace>`) can be started from a finished run. The page embeds that UI and lists the trace steps beside it. Stop Inspect from the same button. It also has “Open in a new tab”.
 
 ## What it does not do yet
@@ -74,11 +78,44 @@ The longer design is in `docs/PLAN.md`. Not in this slice:
 - Eve as the chat runtime (it wants Node 24). The chat calls Anthropic, OpenAI, or an OpenAI-compatible endpoint, or the local generator.
 - A separate runner container. Docker here packages the whole app, Chrome, and Bombadil together.
 - Drizzle. The schema is applied with `better-sqlite3`.
-- One module per property, tags, shrink, fuzz, cookies/headers, or typing into the live view.
+- One module per property, tags, shrink, a separate fuzz runner, or typing into the live view. The fuzzing skill is prompt guidance when a message asks for a longer search.
 - Attaching Bombadil to a Chrome the app already started (`test-external`). On Chrome 157 that returned `no actions available` immediately. Bombadil launches Chrome itself, which works. A viewport of 1280×800 also returned `no actions available` here; runs use 1024×768.
 - Guaranteed replay. Bombadil’s `--reproduce` is best-effort and can diverge. Shrink is not wired up.
 
 Do not expose this server beyond your own machine. The settings page will call whatever base URL you save, and runs browse the URLs you add.
+
+## Skills
+
+The Skills page is linked from the header, next to Settings. It lists five skills vendored from [Bombadil `.agents/skills`](https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills) at commit `79258b750bd826287411b158261ecaea2f01ae1a`:
+
+- `writing-bombadil-specifications` and `hegel` are appended when the chat drafts a spec.
+- `investigating-bombadil-failures` is appended when a finished run is explained, and when the chat is about a failure.
+- `fuzzing-with-bombadil` is appended when the message asks for a fuzz or a longer search.
+- `hegel-review` is off by default and is appended only when it is enabled and the message is a review.
+
+Each card shows the name, the description from `SKILL.md` frontmatter, the source commit, and an enabled toggle. The toggles are stored in `data/app.db`. Buttons on the card open `SKILL.md` and the reference files. The prompt loads `SKILL.md` and pulls a reference file in only when that skill is the one being used, so the request stays smaller than the whole tree.
+
+The three Bombadil stubs point at `bombadil skill show …`, which 0.8.1 does not ship. The real guides from `lib/bombadil-cli/src/skills/` are copied into each skill’s `references/` directory. Source URLs and commits are in `skills/bombadil/SOURCES.json`.
+
+[hegeldev/hegel-skill](https://github.com/hegeldev/hegel-skill) at `88dc42e0751539d8c68208a8210f70f34f3e275d` was compared with Bombadil’s `hegel` skill. `SKILL.md` and `techniques/` are the same files. Bombadil’s copy also has `LICENSE`. Nothing extra was vendored from the Hegel repo.
+
+Refresh from GitHub downloads the current `main` tree into `data/skills-refresh/<sha>/` and lists added or changed files. It does not overwrite `skills/bombadil/`.
+
+When a skill is disabled, the prompt keeps a one-line fallback instead of the file. The hand-written Hegel checklist is no longer pasted in full.
+
+## Headers, cookies, and WAF blocks
+
+Project settings has an Access section: any number of headers (`Name=value`, up to 20) and cookies (`name=value` or a `Set-Cookie` line, up to 20), plus the Headless checkbox. Save them before a run. A blank secret field on save keeps the stored value.
+
+The best fix for a CloudFront or WAF block is a rule from the site owner that allows a secret header. The second option is an `aws-waf-token` cookie copied from a real browser. That cookie expires. If inspection or a run comes back as a CloudFront 403 or a challenge page, the app says so and points at these settings.
+
+## Headed Chrome
+
+Headless stays on unless you uncheck it for the project or for that run. Headed runs do not pass `--headless`. They pass `--chrome-variant full`.
+
+On Linux with no display, the app starts Xvfb (`Xvfb :99 -screen 0 1280x1024x24`) and sets `DISPLAY` for that Bombadil process. Install `xvfb` on the host (`apt install xvfb`). The Docker image already includes it. `BENCH_TRUST_DISPLAY=1` uses your current `DISPLAY` instead. `BENCH_XVFB_DISPLAY` picks a different screen number.
+
+Bombadil waits until Chrome prints `DevTools listening on …` on stderr. Headed Chrome on Xvfb does not print that line unless it uses the X11 ozone platform and skips the first-run dialog. `scripts/chrome-wrapper.sh` is the `CHROME` binary for headed runs: it execs the real Chrome with `--ozone-platform=x11`, `--disable-gpu`, `--no-first-run`, and `--no-default-browser-check`. Live view and Inspect use the same DevTools port and the saved trace, in both modes.
 
 ## Windows (Docker Desktop)
 
@@ -98,7 +135,8 @@ Then open http://localhost:3000 .
 
 - The app listens on `0.0.0.0:3000` inside the container. Docker Desktop publishes it as `localhost:3000` on Windows.
 - Bombadil Inspect listens on `0.0.0.0:1073` inside the container and is published as `localhost:1073`. The run page embeds that address. If the frame is empty, use “Open in a new tab”.
-- The database, saved keys, specs, traces, and the inspection Chrome profile live in the `bench-data` volume, mounted at `/app/data`.
+- The database, saved keys, specs, traces, skill toggles, and the inspection Chrome profile live in the `bench-data` volume, mounted at `/app/data`. The vendored skills are in the image under `/app/skills`. A GitHub refresh writes into the volume at `/app/data/skills-refresh`.
+- Headed Chrome does not need a Windows display. The image includes Xvfb, and the app starts it when Headless is off.
 
 Stop the app with `Ctrl+C`, then:
 
@@ -112,7 +150,7 @@ To point the container at Ollama on the Windows host, use base URL `http://host.
 
 ## Linux with Docker
 
-The same Compose file works on Linux. Chrome inside the container needs a larger `/dev/shm`; Compose sets `shm_size: 1gb`.
+The same Compose file works on Linux. Chrome inside the container needs a larger `/dev/shm`; Compose sets `shm_size: 1gb`. The image includes `xvfb`, so headed runs work without a host display.
 
 Docker Desktop sets up container networking for you. A Linux Docker engine whose user-defined bridges have no NAT will time out when Bombadil loads a page; that is the engine, not this image.
 

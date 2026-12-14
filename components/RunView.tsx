@@ -98,6 +98,19 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
     setViewerSrc(viewerUrl(body.port));
   }
 
+  const [explanation, setExplanation] = useState("");
+
+  async function explain() {
+    setError("");
+    const response = await fetch(`/api/runs/${runId}/explain`, { method: "POST" });
+    const body = await response.json();
+    if (!response.ok) {
+      setError(body.error ?? "Could not explain the run");
+      return;
+    }
+    setExplanation(body.content ?? "");
+  }
+
   async function closeInspect() {
     await fetch(`/api/runs/${runId}/inspect`, { method: "DELETE" });
     setViewerSrc("");
@@ -125,7 +138,7 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
             <p className="kicker">{run?.originUrl ?? ""}</p>
             <h1>{run?.summary || (running ? "Running" : "Run")}</h1>
             <p className="meta">
-              {run ? `${run.mode} · ${run.timeLimit} · exit ${run.exitCode ?? "—"} · ${run.stateCount} states` : "Loading"}
+              {run ? `${run.mode} · ${run.headless === false ? "headed" : "headless"} · ${run.timeLimit} · exit ${run.exitCode ?? "—"} · ${run.stateCount} states` : "Loading"}
               {run?.parentRunId ? " · replay of a previous trace" : ""}
             </p>
           </div>
@@ -141,6 +154,9 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
                 {busy ? "Starting…" : "Reproduce"}
               </button>
             ) : null}
+            {run && !running ? (
+              <button className="btn" type="button" onClick={() => void explain()}>Explain</button>
+            ) : null}
             {run && !running && run.tracePath ? (
               viewerSrc ? (
                 <button className="btn" type="button" onClick={() => void closeInspect()}>Stop Inspect</button>
@@ -153,6 +169,7 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
           </div>
         </div>
         {error ? <p className="alert">{error}</p> : null}
+        {explanation ? <pre className="preview">{explanation}</pre> : null}
         <div className="run-grid">
           <section className="viewport">
             <div className="chrome-bar">

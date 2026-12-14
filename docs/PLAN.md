@@ -9,7 +9,7 @@ Shipped:
 - Projects, URLs, and one Bombadil spec per script, stored in SQLite via `better-sqlite3` (`data/app.db`). Drizzle is not wired up.
 - A chat panel. It inspects the page in a Chrome the app starts (`CHROME_DEBUG_PORT`, default 9333), then writes a spec. Drafting follows the **Hegel skill** ([hegeldev/hegel-skill](https://github.com/hegeldev/hegel-skill)): ground each property in something observed, pin values when the page has no same-host link to another path, and include a reject check. The scripts are Bombadil, not `@hegeldev/hegel`. “heggel” in the original note is this Hegel skill. The library repo linked below is the engine; the skill is the agent guidance.
 - If `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is set, that model drafts the spec. Otherwise a local generator does, and the reply says so.
-- Runs call `bombadil browser test --headless --no-sandbox` (Bombadil starts Chrome). The page shows the log and JPEG frames from that Chrome’s DevTools port. Results come from `bombadil trace --json --screenshots`. Reproduce uses `--reproduce` on the saved trace and the spec snapshot from that run.
+- Runs call `bombadil browser test --no-sandbox` (Bombadil starts Chrome). Headless is the default. The page shows the log and JPEG frames from that Chrome’s DevTools port. Results come from `bombadil trace --json --screenshots`. Reproduce uses `--reproduce` on the saved trace and the spec snapshot from that run, with the same headers, cookies, and headless choice.
 
 Not shipped, on purpose, so the slice could actually run here:
 
@@ -17,7 +17,9 @@ Not shipped, on purpose, so the slice could actually run here:
 - The Docker runner and agent-browser. Linux can run the binary directly. `test-external` against a Chrome we had already started failed immediately with `no actions available` on Chrome 157. A viewport of 1280×800 failed the same way; 1024×768 works.
 - Per-property modules, the spec compiler, tags, shrink, fuzz, cookies/headers, approval gates, and Drizzle migrations. Editing a script overwrites it; each run stores the source it actually executed.
 
-Also in this slice: a Settings page stores an Anthropic, OpenAI, or OpenAI-compatible key in SQLite (masked when read back; env vars remain the fallback). Finished runs can start `bombadil browser inspect --port 1073 --no-open` and embed that UI. `docker compose up --build` packages Node, Chrome, and Bombadil for Windows Docker Desktop; data stays in a named volume.
+Also in this slice: a Settings page stores an Anthropic, OpenAI, or OpenAI-compatible key in SQLite (masked when read back; env vars remain the fallback). Finished runs can start `bombadil browser inspect --port 1073 --no-open` and embed that UI. `docker compose up --build` packages Node, Chrome, Bombadil, and Xvfb for Windows Docker Desktop; data stays in a named volume.
+
+Follow-up on the same date: a Skills page vendors Bombadil’s `.agents/skills` (commit `79258b75`) and wires the enabled ones into drafting, failure explanations, and fuzz-shaped requests. Projects store extra headers and cookies (masked in the API and logs) and a Headless toggle. Headed runs use `--chrome-variant full` and, on Linux without a display, Xvfb. CloudFront or WAF challenge pages point at those access settings.
 
 Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink.
 
