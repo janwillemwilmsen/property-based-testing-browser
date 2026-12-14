@@ -1,4 +1,4 @@
-export type LlmMode = "anthropic" | "openai" | "stub";
+export type LlmMode = "anthropic" | "openai" | "compatible" | "stub";
 
 export type Project = {
   id: string;
@@ -112,6 +112,8 @@ export type ProjectDetail = {
 export type Health = {
   ok: boolean;
   llm: LlmMode;
+  llmLabel: string;
+  model: string;
   bombadil: string;
   chrome: "up" | "down";
   debugPort: number;

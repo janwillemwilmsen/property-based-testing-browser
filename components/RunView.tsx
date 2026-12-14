@@ -27,6 +27,8 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
   const [error, setError] = useState("");
   const [tick, setTick] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [inspectBusy, setInspectBusy] = useState(false);
+  const [viewerSrc, setViewerSrc] = useState("");
   const logRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
@@ -79,6 +81,28 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
     await fetch(`/api/runs/${runId}`, { method: "DELETE" });
   }
 
+  function viewerUrl(port: number): string {
+    return `${window.location.protocol}//${window.location.hostname}:${port}/`;
+  }
+
+  async function openInspect() {
+    setInspectBusy(true);
+    setError("");
+    const response = await fetch(`/api/runs/${runId}/inspect`, { method: "POST" });
+    const body = await response.json();
+    setInspectBusy(false);
+    if (!response.ok) {
+      setError(body.error ?? "Could not start Bombadil Inspect");
+      return;
+    }
+    setViewerSrc(viewerUrl(body.port));
+  }
+
+  async function closeInspect() {
+    await fetch(`/api/runs/${runId}/inspect`, { method: "DELETE" });
+    setViewerSrc("");
+  }
+
   const run = payload?.run;
   const running = run?.status === "running" || run?.status === "queued";
   const shots = run ? sample(run.states) : [];
@@ -116,6 +140,15 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
               <button className="btn copper" type="button" disabled={busy} onClick={() => void reproduce()}>
                 {busy ? "Starting…" : "Reproduce"}
               </button>
+            ) : null}
+            {run && !running && run.tracePath ? (
+              viewerSrc ? (
+                <button className="btn" type="button" onClick={() => void closeInspect()}>Stop Inspect</button>
+              ) : (
+                <button className="btn" type="button" disabled={inspectBusy} onClick={() => void openInspect()}>
+                  {inspectBusy ? "Starting Inspect…" : "Bombadil Inspect"}
+                </button>
+              )
             ) : null}
           </div>
         </div>
@@ -178,6 +211,33 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
                 ))}
               </div>
             </div>
+            {viewerSrc ? (
+              <div className="card stack">
+                <h2>Bombadil Inspect</h2>
+                <p className="meta">
+                  Step through every action. Each row is the state before and after that action, with the screenshots and snapshots Bombadil stored in the trace.
+                </p>
+                <div className="row">
+                  <a className="btn" href={viewerSrc} target="_blank" rel="noreferrer">Open in a new tab</a>
+                </div>
+                <iframe className="inspect-frame" src={viewerSrc} title="Bombadil Inspect" />
+              </div>
+            ) : null}
+            {run.states.length ? (
+              <div className="card">
+                <h2>Steps</h2>
+                <p className="meta">{run.stateCount} states in the trace. Bombadil Inspect shows the before and after of each one.</p>
+                <ol className="steps">
+                  {run.states.slice(0, 80).map((state) => (
+                    <li key={state.index}>
+                      <span>{state.index}</span>
+                      <span>{state.action || "—"}</span>
+                      <span>{state.url || ""}{state.violations.length ? ` · ${state.violations.length} violation` : ""}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
             {shots.length ? (
               <div className="card">
                 <h2>States</h2>

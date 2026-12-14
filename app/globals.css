@@ -100,6 +100,66 @@ a { color: inherit; text-decoration: none; }
 
 .pill.warn { color: var(--copper); }
 
+.settings-link { font-weight: 600; }
+
+.settings-form { max-width: 720px; }
+
+.settings-form h1, .page > h1 {
+  font-family: var(--serif);
+  font-size: 48px;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  margin: 0 0 12px;
+}
+
+.choices { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+
+.choices legend { font-weight: 600; margin-bottom: 4px; }
+
+.choice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: white;
+}
+
+.choice.selected { border-color: var(--green); background: #f3f8f4; }
+
+.choice strong { display: block; }
+
+.check { flex-direction: row; align-items: center; gap: 8px; }
+
+.inspect-frame {
+  width: 100%;
+  height: 720px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+}
+
+.steps {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: 4.5rem 9rem minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.steps li span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .page { width: min(1100px, calc(100% - 40px)); margin: 0 auto; padding: 36px 0 64px; }
 
 .hero h1 {

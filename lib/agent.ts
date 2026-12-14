@@ -1,7 +1,8 @@
-import { addMessage, createScript, createTarget, getProject, listTargets, recentMessages } from "./db";
+import { addMessage, createScript, createTarget, getProject, listTargets, readLlmSettings, recentMessages } from "./db";
 import { inspectUrl } from "./inspect";
+import { completeWithLlm, resolveLlm, type LlmMode } from "./llm";
 import { evidenceLine, generateSpec } from "./specgen";
-import type { LlmMode, PageFacts, Script, Target } from "./types";
+import type { PageFacts, Script, Target } from "./types";
 import { normalizeTarget } from "./urls";
 import { validateSpec } from "./validate";
 
@@ -33,10 +34,12 @@ Do not export raw cells, strings, or helpers. Do not export from "@antithesishq/
 Reply with one JSON object and no markdown fence:
 {"reply":"short explanation citing the evidence","title":"short script title","intent":"one sentence","code":"the full typescript module"}`;
 
+export function currentLlm() {
+  return resolveLlm(readLlmSettings(), process.env);
+}
+
 export function llmMode(): LlmMode {
-  if (process.env.ANTHROPIC_API_KEY?.trim()) return "anthropic";
-  if (process.env.OPENAI_API_KEY?.trim()) return "openai";
-  return "stub";
+  return currentLlm().mode;
 }
 
 function wantsDraft(message: string, hasUrl: boolean): boolean {
@@ -83,53 +86,6 @@ function parseModel(text: string): Draft | null {
   };
 }
 
-async function callAnthropic(user: string): Promise<string> {
-  const response = await fetch(process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    signal: AbortSignal.timeout(60_000),
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": process.env.ANTHROPIC_API_KEY?.trim() ?? "",
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5",
-      max_tokens: 8000,
-      system: SYSTEM,
-      messages: [{ role: "user", content: user }],
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(`Anthropic returned ${response.status}`);
-  }
-  const body = (await response.json()) as { content?: { type: string; text?: string }[] };
-  return (body.content ?? []).map((part) => part.text ?? "").join("\n");
-}
-
-async function callOpenAI(user: string): Promise<string> {
-  const base = (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "");
-  const response = await fetch(`${base}/chat/completions`, {
-    method: "POST",
-    signal: AbortSignal.timeout(60_000),
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${process.env.OPENAI_API_KEY?.trim() ?? ""}`,
-    },
-    body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-      temperature: 0.2,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: SYSTEM },
-        { role: "user", content: user },
-      ],
-    }),
-  });
-  if (!response.ok) throw new Error(`OpenAI returned ${response.status}`);
-  const body = (await response.json()) as { choices?: { message?: { content?: string } }[] };
-  return body.choices?.[0]?.message?.content ?? "";
-}
-
 export async function chat(projectId: string, message: string): Promise<{
   script: Script | null;
   target: Target | null;
@@ -167,7 +123,8 @@ export async function chat(projectId: string, message: string): Promise<{
 
   const facts = await inspectUrl(target.originUrl);
   const local = generateSpec(facts);
-  const mode = llmMode();
+  const llm = currentLlm();
+  const mode = llm.mode;
   let draft: Draft = {
     reply: "",
     title: local.title,
@@ -178,7 +135,7 @@ export async function chat(projectId: string, message: string): Promise<{
 
   if (mode === "stub") {
     note =
-      "No ANTHROPIC_API_KEY or OPENAI_API_KEY is set, so this spec was written by the local Hegel-guided generator. Set either key and ask again if you want a model to draft the next one.";
+      "No model is configured, so this spec was written by the local Hegel-guided generator. Add a provider under Settings, or set ANTHROPIC_API_KEY or OPENAI_API_KEY.";
     draft.reply = [
       evidenceLine(facts),
       "",
@@ -204,7 +161,7 @@ export async function chat(projectId: string, message: string): Promise<{
       .filter(Boolean)
       .join("\n\n");
     try {
-      const raw = mode === "anthropic" ? await callAnthropic(userPrompt) : await callOpenAI(userPrompt);
+      const raw = await completeWithLlm(llm, SYSTEM, userPrompt);
       const parsed = parseModel(raw);
       const problem = parsed ? validateSpec(parsed.code) : "The model did not return a spec";
       if (!parsed || problem) {
@@ -212,11 +169,7 @@ export async function chat(projectId: string, message: string): Promise<{
         draft.reply = `${evidenceLine(facts)}\n\n${note}`;
       } else {
         draft = parsed;
-        draft.reply = `${evidenceLine(facts)}\n\n${parsed.reply}\n\nDrafted by ${
-          mode === "anthropic"
-            ? process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5"
-            : process.env.OPENAI_MODEL || "gpt-4o-mini"
-        }.`;
+        draft.reply = `${evidenceLine(facts)}\n\n${parsed.reply}\n\nDrafted by ${llm.label}${llm.model ? ` (${llm.model})` : ""}.`;
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : "model request failed";

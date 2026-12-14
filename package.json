@@ -7,7 +7,7 @@
     "dev": "next dev -H 127.0.0.1 -p 3000",
     "build": "next build",
     "start": "next start -H 127.0.0.1 -p 3000",
-    "test": "node --experimental-strip-types --test tests/urls.test.ts tests/specgen.test.ts tests/validate.test.ts tests/trace.test.ts",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
     "typecheck:specs": "tsc -p specs/tsconfig.json"
   },
   "engines": {

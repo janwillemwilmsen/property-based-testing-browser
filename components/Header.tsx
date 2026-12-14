@@ -8,15 +8,27 @@ export default function Header({ crumb }: { crumb?: React.ReactNode }) {
   const [health, setHealth] = useState<Health | null>(null);
 
   useEffect(() => {
-    fetch("/api/health", { cache: "no-store" })
-      .then((response) => response.json())
-      .then((body: Health) => setHealth(body))
-      .catch(() => setHealth(null));
+    let stop = false;
+    const load = () => {
+      fetch("/api/health", { cache: "no-store" })
+        .then((response) => response.json())
+        .then((body: Health) => {
+          if (!stop) setHealth(body);
+        })
+        .catch(() => {
+          if (!stop) setHealth(null);
+        });
+    };
+    load();
+    window.addEventListener("bench-settings", load);
+    return () => {
+      stop = true;
+      window.removeEventListener("bench-settings", load);
+    };
   }, []);
 
   const llm = health?.llm ?? "stub";
-  const label =
-    llm === "stub" ? "Local generator" : llm === "anthropic" ? "Anthropic" : "OpenAI";
+  const label = health?.llmLabel ?? (llm === "stub" ? "Local generator" : llm);
 
   return (
     <header className="top">
@@ -25,7 +37,8 @@ export default function Header({ crumb }: { crumb?: React.ReactNode }) {
         Bench
       </Link>
       {crumb ? <div className="crumb">{crumb}</div> : <p className="top-note">Property-based website testing with Bombadil</p>}
-      <span className={llm === "stub" ? "pill warn" : "pill"} title={health?.bombadil ?? ""}>
+      <Link href="/settings" className="settings-link">Settings</Link>
+      <span className={llm === "stub" ? "pill warn" : "pill"} title={health?.model || health?.bombadil || ""}>
         {label}
       </span>
     </header>

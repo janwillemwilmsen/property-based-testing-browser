@@ -17,7 +17,9 @@ Not shipped, on purpose, so the slice could actually run here:
 - The Docker runner and agent-browser. Linux can run the binary directly. `test-external` against a Chrome we had already started failed immediately with `no actions available` on Chrome 157. A viewport of 1280×800 failed the same way; 1024×768 works.
 - Per-property modules, the spec compiler, tags, shrink, fuzz, cookies/headers, approval gates, and Drizzle migrations. Editing a script overwrites it; each run stores the source it actually executed.
 
-Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink. Docker only matters again if Windows has to be a target.
+Also in this slice: a Settings page stores an Anthropic, OpenAI, or OpenAI-compatible key in SQLite (masked when read back; env vars remain the fallback). Finished runs can start `bombadil browser inspect --port 1073 --no-open` and embed that UI. `docker compose up --build` packages Node, Chrome, and Bombadil for Windows Docker Desktop; data stays in a named volume.
+
+Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink.
 
 Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension). The proof of concept above uses Bombadil 0.8.1.
 

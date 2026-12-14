@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { emptySettings, type LlmSettings } from "./llm";
 import type {
   ChatMessage,
   Project,
@@ -67,6 +68,10 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at TEXT,
   finished_at TEXT,
   created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS violations (
   id TEXT PRIMARY KEY,
@@ -497,6 +502,45 @@ export function replaceViolations(
         url: row.url,
         screenshot: row.screenshot,
       });
+    }
+  });
+  tx();
+}
+
+const SETTING_FIELDS: [keyof LlmSettings, string][] = [
+  ["provider", "llm_provider"],
+  ["anthropicApiKey", "anthropic_api_key"],
+  ["anthropicModel", "anthropic_model"],
+  ["openaiApiKey", "openai_api_key"],
+  ["openaiModel", "openai_model"],
+  ["openaiBaseUrl", "openai_base_url"],
+  ["compatibleBaseUrl", "compatible_base_url"],
+  ["compatibleApiKey", "compatible_api_key"],
+  ["compatibleModel", "compatible_model"],
+];
+
+export function readLlmSettings(): LlmSettings {
+  const rows = database().prepare(`SELECT key, value FROM settings`).all() as { key: string; value: string }[];
+  const map = new Map(rows.map((row) => [row.key, row.value]));
+  const settings = emptySettings();
+  for (const [field, key] of SETTING_FIELDS) {
+    const value = map.get(key);
+    if (value === undefined) continue;
+    if (field === "provider" && !["", "local", "anthropic", "openai", "compatible"].includes(value)) continue;
+    settings[field] = value as never;
+  }
+  return settings;
+}
+
+export function writeLlmSettings(settings: LlmSettings): void {
+  const db = database();
+  const upsert = db.prepare(
+    `INSERT INTO settings (key, value) VALUES (@key, @value)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  );
+  const tx = db.transaction(() => {
+    for (const [field, key] of SETTING_FIELDS) {
+      upsert.run({ key, value: settings[field] });
     }
   });
   tx();
