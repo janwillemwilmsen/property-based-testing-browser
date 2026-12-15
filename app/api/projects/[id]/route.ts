@@ -1,6 +1,21 @@
 import { publicAccess, normalizeAccess, redactStoredAccess } from "@/lib/access";
 import { deleteProject, getProject, listMessages, listRuns, listScripts, listTargets, updateProjectAccess } from "@/lib/db";
+import { chromePath } from "@/lib/chrome";
+import { readChromeVersion, resolveUserAgent } from "@/lib/ua";
 import { isId } from "@/lib/validate";
+import type { Project } from "@/lib/types";
+
+function withUserAgentPreview(project: Project): Project {
+  let versionText = "";
+  try {
+    versionText = readChromeVersion(chromePath());
+  } catch {
+    versionText = "";
+  }
+  const chrome = resolveUserAgent({ mode: "chrome", custom: "", headless: false, versionText });
+  const headless = resolveUserAgent({ mode: "bombadil", custom: "", headless: true, versionText });
+  return { ...project, userAgentChrome: chrome.effective, userAgentHeadless: headless.effective };
+}
 
 export const dynamic = "force-dynamic";
 
@@ -13,12 +28,14 @@ export async function GET(_request: Request, ctx: Ctx): Promise<Response> {
   if (!project) return Response.json({ error: "Unknown project" }, { status: 404 });
   const access = publicAccess(project);
   return Response.json({
-    project: {
+    project: withUserAgentPreview({
       ...project,
       headers: access.headers,
       cookies: access.cookies.map((cookie) => cookie.hint),
       headless: access.headless,
-    },
+      userAgentMode: access.userAgentMode,
+      userAgent: access.userAgent,
+    }),
     targets: listTargets(id),
     scripts: listScripts(id),
     messages: listMessages(id),
@@ -35,11 +52,24 @@ export async function PATCH(request: Request, ctx: Ctx): Promise<Response> {
       headers?: { name?: string; value?: string; keep?: boolean }[];
       cookies?: { value?: string; keep?: boolean; index?: number }[];
       headless?: boolean;
+      userAgentMode?: "chrome" | "bombadil" | "custom";
+      userAgent?: string;
     };
     const access = normalizeAccess(body, project);
     updateProjectAccess(id, access);
     const saved = getProject(id);
-    return Response.json({ project: saved ? { ...saved, ...publicAccess(saved), cookies: publicAccess(saved).cookies } : null });
+    if (!saved) return Response.json({ project: null });
+    const pub = publicAccess(saved);
+    return Response.json({
+      project: withUserAgentPreview({
+        ...saved,
+        headers: pub.headers,
+        cookies: pub.cookies.map((cookie) => cookie.hint),
+        headless: pub.headless,
+        userAgentMode: pub.userAgentMode,
+        userAgent: pub.userAgent,
+      }),
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not save access settings";
     return Response.json({ error: message }, { status: 400 });

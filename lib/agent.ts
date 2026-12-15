@@ -119,6 +119,8 @@ export async function chat(projectId: string, message: string): Promise<{
     headers: project.headers,
     cookies: project.cookies,
     headless: project.headless,
+    userAgentMode: project.userAgentMode,
+    userAgent: project.userAgent,
   });
   const skills = draftSkillPrompt(trimmed, listSkillToggles());
   const local = generateSpec(facts);

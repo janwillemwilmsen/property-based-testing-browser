@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { headlessFromStored, type UserAgentMode } from "./access";
 import { emptySettings, type LlmSettings } from "./llm";
 import type {
   ChatMessage,
@@ -120,9 +121,13 @@ function database(): Database.Database {
     ensureColumn(db, "projects", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "projects", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "projects", "headless", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "projects", "user_agent_mode", "TEXT NOT NULL DEFAULT 'chrome'");
+    ensureColumn(db, "projects", "user_agent", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "runs", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "headless", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "runs", "user_agent_mode", "TEXT NOT NULL DEFAULT 'chrome'");
+    ensureColumn(db, "runs", "user_agent", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "messages", "skills_json", "TEXT NOT NULL DEFAULT '[]'");
     const now = new Date().toISOString();
     db.prepare(
@@ -141,6 +146,11 @@ export function uid(): string {
   return crypto.randomUUID();
 }
 
+function normalizeMode(value: unknown): UserAgentMode {
+  if (value === "bombadil" || value === "custom") return value;
+  return "chrome";
+}
+
 function mapProject(row: Record<string, unknown>): Project {
   return {
     id: String(row.id),
@@ -149,7 +159,9 @@ function mapProject(row: Record<string, unknown>): Project {
     createdAt: String(row.created_at),
     headers: jsonList(row.headers_json),
     cookies: jsonList<string>(row.cookies_json),
-    headless: row.headless === undefined ? true : Number(row.headless) !== 0,
+    headless: headlessFromStored(row.headless),
+    userAgentMode: normalizeMode(row.user_agent_mode),
+    userAgent: String(row.user_agent ?? ""),
     targetCount: row.target_count === undefined ? undefined : Number(row.target_count),
     scriptCount: row.script_count === undefined ? undefined : Number(row.script_count),
     runCount: row.run_count === undefined ? undefined : Number(row.run_count),
@@ -221,7 +233,9 @@ function mapRun(row: Record<string, unknown>): Run {
     liveUrl: String(row.live_url ?? ""),
     headers: jsonList(row.headers_json),
     cookies: jsonList<string>(row.cookies_json),
-    headless: row.headless === undefined ? true : Number(row.headless) !== 0,
+    headless: headlessFromStored(row.headless),
+    userAgentMode: normalizeMode(row.user_agent_mode),
+    userAgent: String(row.user_agent ?? ""),
     startedAt: row.started_at ? String(row.started_at) : null,
     finishedAt: row.finished_at ? String(row.finished_at) : null,
     createdAt: String(row.created_at),
@@ -433,17 +447,26 @@ export function addMessage(input: {
 
 export function updateProjectAccess(
   id: string,
-  access: { headers: { name: string; value: string }[]; cookies: string[]; headless: boolean },
+  access: {
+    headers: { name: string; value: string }[];
+    cookies: string[];
+    headless: boolean;
+    userAgentMode: UserAgentMode;
+    userAgent: string;
+  },
 ): void {
   database()
     .prepare(
-      `UPDATE projects SET headers_json = @headers_json, cookies_json = @cookies_json, headless = @headless WHERE id = @id`,
+      `UPDATE projects SET headers_json = @headers_json, cookies_json = @cookies_json, headless = @headless,
+        user_agent_mode = @user_agent_mode, user_agent = @user_agent WHERE id = @id`,
     )
     .run({
       id,
       headers_json: JSON.stringify(access.headers),
       cookies_json: JSON.stringify(access.cookies),
       headless: access.headless ? 1 : 0,
+      user_agent_mode: access.userAgentMode,
+      user_agent: access.userAgent,
     });
 }
 
@@ -491,6 +514,8 @@ export function createRun(input: {
   headers?: { name: string; value: string }[];
   cookies?: string[];
   headless?: boolean;
+  userAgentMode?: UserAgentMode;
+  userAgent?: string;
 }): Run {
   const now = new Date().toISOString();
   const row = {
@@ -515,6 +540,8 @@ export function createRun(input: {
     headers_json: JSON.stringify(input.headers ?? []),
     cookies_json: JSON.stringify(input.cookies ?? []),
     headless: input.headless === false ? 0 : 1,
+    user_agent_mode: input.userAgentMode === "bombadil" || input.userAgentMode === "custom" ? input.userAgentMode : "chrome",
+    user_agent: input.userAgent ?? "",
     started_at: now,
     finished_at: null,
     created_at: now,
@@ -524,11 +551,11 @@ export function createRun(input: {
       `INSERT INTO runs (
         id, project_id, target_id, script_id, mode, status, exit_code, time_limit,
         origin_url, allow_url, spec_snapshot, trace_path, log, summary, state_count,
-        states_json, parent_run_id, live_url, headers_json, cookies_json, headless, started_at, finished_at, created_at
+        states_json, parent_run_id, live_url, headers_json, cookies_json, headless, user_agent_mode, user_agent, started_at, finished_at, created_at
       ) VALUES (
         @id, @project_id, @target_id, @script_id, @mode, @status, @exit_code, @time_limit,
         @origin_url, @allow_url, @spec_snapshot, @trace_path, @log, @summary, @state_count,
-        @states_json, @parent_run_id, @live_url, @headers_json, @cookies_json, @headless, @started_at, @finished_at, @created_at
+        @states_json, @parent_run_id, @live_url, @headers_json, @cookies_json, @headless, @user_agent_mode, @user_agent, @started_at, @finished_at, @created_at
       )`,
     )
     .run(row);

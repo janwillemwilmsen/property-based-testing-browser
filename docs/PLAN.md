@@ -21,6 +21,8 @@ Also in this slice: a Settings page stores an Anthropic, OpenAI, or OpenAI-compa
 
 Follow-up on the same date: a Skills page vendors Bombadil’s `.agents/skills` (commit `79258b75`) and wires the enabled ones into drafting, failure explanations, and fuzz-shaped requests. Projects store extra headers and cookies (masked in the API and logs) and a Headless toggle. Headed runs use `--chrome-variant full` and, on Linux without a display, Xvfb. CloudFront or WAF challenge pages point at those access settings.
 
+Later the same day: saving Headless unchecked stays unchecked. Projects default to a real Chrome User-Agent (`HeadlessChrome` replaced by `Chrome`), passed through Chrome’s `--user-agent` because Bombadil 0.8.1 has no flag for it. Bombadil still has no Windows binary, so headed mode in Docker stays on Xvfb.
+
 Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink.
 
 Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension). The proof of concept above uses Bombadil 0.8.1.
