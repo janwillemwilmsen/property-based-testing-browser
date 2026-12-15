@@ -1,10 +1,15 @@
 export type LlmMode = "anthropic" | "openai" | "compatible" | "stub";
 
+export type HeaderPair = { name: string; value: string };
+
 export type Project = {
   id: string;
   name: string;
   description: string;
   createdAt: string;
+  headers: HeaderPair[];
+  cookies: string[];
+  headless: boolean;
   targetCount?: number;
   scriptCount?: number;
   runCount?: number;
@@ -37,6 +42,7 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   scriptId: string | null;
+  skills: string[];
   createdAt: string;
 };
 
@@ -66,6 +72,9 @@ export type Run = {
   stateCount: number;
   parentRunId: string | null;
   liveUrl: string;
+  headers: HeaderPair[];
+  cookies: string[];
+  headless: boolean;
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
@@ -99,6 +108,7 @@ export type PageFacts = {
   buttonTexts: string[];
   inspectedVia: "chrome" | "fetch" | "none";
   note: string;
+  blocked?: boolean;
 };
 
 export type ProjectDetail = {

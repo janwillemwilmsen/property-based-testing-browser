@@ -37,6 +37,7 @@ export default function Header({ crumb }: { crumb?: React.ReactNode }) {
         Bench
       </Link>
       {crumb ? <div className="crumb">{crumb}</div> : <p className="top-note">Property-based website testing with Bombadil</p>}
+      <Link href="/skills" className="settings-link">Skills</Link>
       <Link href="/settings" className="settings-link">Settings</Link>
       <span className={llm === "stub" ? "pill warn" : "pill"} title={health?.model || health?.bombadil || ""}>
         {label}

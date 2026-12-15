@@ -4,6 +4,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-liberation \
     wget \
+    xvfb \
+    xauth \
     libnss3 \
     libatk-bridge2.0-0 \
     libgtk-3-0 \

@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { browserTestArgs, detectWaf, type AccessSettings } from "./access";
 import { bombadilBin } from "./bombadil";
 import { chromePath } from "./chrome";
+import { ensureDisplay } from "./display";
 import { CdpPage, listTargets, pickPage } from "./cdp";
 import { getRun, updateRun, replaceViolations } from "./db";
 import { readTrace } from "./trace";
@@ -189,26 +191,39 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     actives().delete(runId);
     return;
   }
-  const args = [
-    "browser",
-    "test",
-    "--headless",
-    "--no-sandbox",
-    "--width",
-    "1024",
-    "--height",
-    "768",
-    "--allow-url",
-    run.allowUrl,
-    "--output-path",
-    output,
-    "--output-path-overwrite",
-  ];
-  if (reproduceFrom) args.push("--reproduce", reproduceFrom);
-  else args.push("--time-limit", run.timeLimit);
-  args.push(run.originUrl, specPath(runId));
-
-  appendLog(runId, active, `$ bombadil ${args.join(" ")}\n`);
+  const access: AccessSettings = {
+    headers: run.headers,
+    cookies: run.cookies,
+    headless: run.headless,
+  };
+  const built = browserTestArgs({
+    originUrl: run.originUrl,
+    allowUrl: run.allowUrl,
+    specPath: specPath(runId),
+    outputPath: output,
+    timeLimit: run.timeLimit,
+    reproduceFrom,
+    access,
+  });
+  const args = built.args;
+  appendLog(runId, active, `${built.logLine}\n`);
+  let display = process.env.DISPLAY;
+  if (!access.headless) {
+    try {
+      display = await ensureDisplay();
+      appendLog(runId, active, `Headed Chrome on DISPLAY=${display}\n`);
+    } catch (error) {
+      appendLog(runId, active, `${error instanceof Error ? error.message : "No display"}\n`);
+      updateRun(runId, {
+        status: "failed",
+        summary: "Headed mode needs a display. Xvfb did not start.",
+        log: active.log,
+        finished_at: new Date().toISOString(),
+      });
+      actives().delete(runId);
+      return;
+    }
+  }
   if (active.cancelled) {
     updateRun(runId, {
       status: "cancelled",
@@ -223,7 +238,13 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
   const proc = spawn(bombadilBin(), args, {
     cwd: process.cwd(),
     detached: true,
-    env: { ...process.env, NO_COLOR: "1", CHROME: chrome },
+    env: {
+      ...process.env,
+      NO_COLOR: "1",
+      CHROME: access.headless ? chrome : path.join(process.cwd(), "scripts", "chrome-wrapper.sh"),
+      BENCH_CHROME_BIN: chrome,
+      ...(display ? { DISPLAY: display } : {}),
+    },
   });
   active.proc = proc;
   const capture = captureLoop(runId, hostOf(run.originUrl), proc, abort.signal);
@@ -286,8 +307,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     appendLog(runId, active, "\nBombadil did not write a trace file.\n");
   }
 
+  const blocked = detectWaf({ body: active.log, status: /403/.test(active.log) ? 403 : undefined });
   const status = active.cancelled ? "cancelled" : exitCode === 1 ? "failed" : "done";
-  const summary = active.cancelled ? "Cancelled" : summaryFor(exitCode, violationCount);
+  const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, violationCount);
   updateRun(runId, {
     status,
     exit_code: exitCode,

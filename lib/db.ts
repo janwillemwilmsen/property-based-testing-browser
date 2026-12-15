@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_toggles (
+  skill_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS violations (
   id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -87,6 +91,22 @@ CREATE TABLE IF NOT EXISTS violations (
 type Store = { db?: Database.Database };
 const globalStore = globalThis as typeof globalThis & { __benchDb?: Store };
 
+function ensureColumn(db: Database.Database, table: string, column: string, ddl: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!columns.some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  }
+}
+
+function jsonList<T>(value: unknown): T[] {
+  try {
+    const parsed = JSON.parse(String(value ?? "[]"));
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function database(): Database.Database {
   if (!globalStore.__benchDb) globalStore.__benchDb = {};
   if (!globalStore.__benchDb.db) {
@@ -97,6 +117,13 @@ function database(): Database.Database {
     db.pragma("foreign_keys = ON");
     db.pragma("busy_timeout = 5000");
     db.exec(SCHEMA);
+    ensureColumn(db, "projects", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "projects", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "projects", "headless", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "runs", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "runs", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, "runs", "headless", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "messages", "skills_json", "TEXT NOT NULL DEFAULT '[]'");
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE runs
@@ -120,6 +147,9 @@ function mapProject(row: Record<string, unknown>): Project {
     name: String(row.name),
     description: String(row.description ?? ""),
     createdAt: String(row.created_at),
+    headers: jsonList(row.headers_json),
+    cookies: jsonList<string>(row.cookies_json),
+    headless: row.headless === undefined ? true : Number(row.headless) !== 0,
     targetCount: row.target_count === undefined ? undefined : Number(row.target_count),
     scriptCount: row.script_count === undefined ? undefined : Number(row.script_count),
     runCount: row.run_count === undefined ? undefined : Number(row.run_count),
@@ -158,6 +188,7 @@ function mapMessage(row: Record<string, unknown>): ChatMessage {
     role: row.role as ChatMessage["role"],
     content: String(row.content),
     scriptId: row.script_id ? String(row.script_id) : null,
+    skills: jsonList<string>(row.skills_json),
     createdAt: String(row.created_at),
   };
 }
@@ -188,6 +219,9 @@ function mapRun(row: Record<string, unknown>): Run {
     stateCount: Number(row.state_count ?? 0),
     parentRunId: row.parent_run_id ? String(row.parent_run_id) : null,
     liveUrl: String(row.live_url ?? ""),
+    headers: jsonList(row.headers_json),
+    cookies: jsonList<string>(row.cookies_json),
+    headless: row.headless === undefined ? true : Number(row.headless) !== 0,
     startedAt: row.started_at ? String(row.started_at) : null,
     finishedAt: row.finished_at ? String(row.finished_at) : null,
     createdAt: String(row.created_at),
@@ -377,6 +411,7 @@ export function addMessage(input: {
   role: ChatMessage["role"];
   content: string;
   scriptId?: string | null;
+  skills?: string[];
 }): ChatMessage {
   const row = {
     id: uid(),
@@ -384,15 +419,49 @@ export function addMessage(input: {
     role: input.role,
     content: input.content,
     script_id: input.scriptId ?? null,
+    skills_json: JSON.stringify(input.skills ?? []),
     created_at: new Date().toISOString(),
   };
   database()
     .prepare(
-      `INSERT INTO messages (id, project_id, role, content, script_id, created_at)
-       VALUES (@id, @project_id, @role, @content, @script_id, @created_at)`,
+      `INSERT INTO messages (id, project_id, role, content, script_id, skills_json, created_at)
+       VALUES (@id, @project_id, @role, @content, @script_id, @skills_json, @created_at)`,
     )
     .run(row);
   return mapMessage(row);
+}
+
+export function updateProjectAccess(
+  id: string,
+  access: { headers: { name: string; value: string }[]; cookies: string[]; headless: boolean },
+): void {
+  database()
+    .prepare(
+      `UPDATE projects SET headers_json = @headers_json, cookies_json = @cookies_json, headless = @headless WHERE id = @id`,
+    )
+    .run({
+      id,
+      headers_json: JSON.stringify(access.headers),
+      cookies_json: JSON.stringify(access.cookies),
+      headless: access.headless ? 1 : 0,
+    });
+}
+
+export function listSkillToggles(): Map<string, boolean> {
+  const rows = database().prepare(`SELECT skill_id, enabled FROM skill_toggles`).all() as {
+    skill_id: string;
+    enabled: number;
+  }[];
+  return new Map(rows.map((row) => [row.skill_id, row.enabled !== 0]));
+}
+
+export function setSkillEnabled(skillId: string, enabled: boolean): void {
+  database()
+    .prepare(
+      `INSERT INTO skill_toggles (skill_id, enabled) VALUES (?, ?)
+       ON CONFLICT(skill_id) DO UPDATE SET enabled = excluded.enabled`,
+    )
+    .run(skillId, enabled ? 1 : 0);
 }
 
 export function listRuns(projectId: string): Run[] {
@@ -419,6 +488,9 @@ export function createRun(input: {
   allowUrl: string;
   specSnapshot: string;
   parentRunId: string | null;
+  headers?: { name: string; value: string }[];
+  cookies?: string[];
+  headless?: boolean;
 }): Run {
   const now = new Date().toISOString();
   const row = {
@@ -440,6 +512,9 @@ export function createRun(input: {
     states_json: "[]",
     parent_run_id: input.parentRunId,
     live_url: "",
+    headers_json: JSON.stringify(input.headers ?? []),
+    cookies_json: JSON.stringify(input.cookies ?? []),
+    headless: input.headless === false ? 0 : 1,
     started_at: now,
     finished_at: null,
     created_at: now,
@@ -449,11 +524,11 @@ export function createRun(input: {
       `INSERT INTO runs (
         id, project_id, target_id, script_id, mode, status, exit_code, time_limit,
         origin_url, allow_url, spec_snapshot, trace_path, log, summary, state_count,
-        states_json, parent_run_id, live_url, started_at, finished_at, created_at
+        states_json, parent_run_id, live_url, headers_json, cookies_json, headless, started_at, finished_at, created_at
       ) VALUES (
         @id, @project_id, @target_id, @script_id, @mode, @status, @exit_code, @time_limit,
         @origin_url, @allow_url, @spec_snapshot, @trace_path, @log, @summary, @state_count,
-        @states_json, @parent_run_id, @live_url, @started_at, @finished_at, @created_at
+        @states_json, @parent_run_id, @live_url, @headers_json, @cookies_json, @headless, @started_at, @finished_at, @created_at
       )`,
     )
     .run(row);

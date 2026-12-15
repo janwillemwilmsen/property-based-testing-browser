@@ -1,10 +1,11 @@
+import { redactStoredAccess } from "@/lib/access";
 import { createProject, createTarget, listProjects } from "@/lib/db";
 import { normalizeTarget } from "@/lib/urls";
 
 export const dynamic = "force-dynamic";
 
 export function GET(): Response {
-  return Response.json({ projects: listProjects() });
+  return Response.json({ projects: listProjects().map(redactStoredAccess) });
 }
 
 export async function POST(request: Request): Promise<Response> {

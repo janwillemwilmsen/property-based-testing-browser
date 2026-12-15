@@ -1,6 +1,7 @@
-import { addMessage, createScript, createTarget, getProject, listTargets, readLlmSettings, recentMessages } from "./db";
+import { addMessage, createScript, createTarget, getProject, getRun, listSkillToggles, listTargets, listViolations, readLlmSettings, recentMessages } from "./db";
 import { inspectUrl } from "./inspect";
 import { completeWithLlm, resolveLlm, type LlmMode } from "./llm";
+import { draftSkillPrompt, investigateSkillPrompt } from "./skills";
 import { evidenceLine, generateSpec } from "./specgen";
 import type { PageFacts, Script, Target } from "./types";
 import { normalizeTarget } from "./urls";
@@ -8,14 +9,7 @@ import { validateSpec } from "./validate";
 
 const SYSTEM = `You draft Bombadil browser specifications for a local workbench.
 
-Bombadil (Antithesis) explores a website and checks temporal properties. You are not writing Hegel library tests (@hegeldev/hegel) and not Playwright tests. Use the Hegel skill's judgment only: https://github.com/hegeldev/hegel-skill
-
-Hegel rules to follow:
-- Ground every property in evidence from the page inspection. Name that evidence in a comment. Do not invent business rules the page did not show.
-- One property per export.
-- Pin values, not only validity, when the inspection supports it. If there are no links to another path on the same host, the observed title and h1 text are fair pinned invariants. If the site has same-host links, do not pin one page's exact title; require a non-empty title or another structural fact instead.
-- Include an accept-direction property (what a good page must show) and a reject-direction property (what must not happen, such as landing on a not-found page). Re-export Bombadil's defaults so uncaught exceptions and HTTP errors stay covered.
-- A property that cannot fail is not a property. Do not assert something the spec itself just assigned.
+Bombadil (Antithesis) explores a website and checks temporal properties. You are not writing @hegeldev/hegel library tests and not Playwright tests. Follow the skill text appended after this message. Where a skill is disabled, follow only its one-line fallback.
 
 Bombadil syntax you may use, and nothing else:
 - import { always, eventually, now, next } from "@antithesishq/bombadil"
@@ -121,7 +115,12 @@ export async function chat(projectId: string, message: string): Promise<{
     return { script: null, target, llm: llmMode() };
   }
 
-  const facts = await inspectUrl(target.originUrl);
+  const facts = await inspectUrl(target.originUrl, {
+    headers: project.headers,
+    cookies: project.cookies,
+    headless: project.headless,
+  });
+  const skills = draftSkillPrompt(trimmed, listSkillToggles());
   const local = generateSpec(facts);
   const llm = currentLlm();
   const mode = llm.mode;
@@ -161,7 +160,7 @@ export async function chat(projectId: string, message: string): Promise<{
       .filter(Boolean)
       .join("\n\n");
     try {
-      const raw = await completeWithLlm(llm, SYSTEM, userPrompt);
+      const raw = await completeWithLlm(llm, `${SYSTEM}\n\n${skills.text}`, userPrompt);
       const parsed = parseModel(raw);
       const problem = parsed ? validateSpec(parsed.code) : "The model did not return a spec";
       if (!parsed || problem) {
@@ -186,6 +185,12 @@ export async function chat(projectId: string, message: string): Promise<{
     draft.reply = `${evidenceLine(facts)}\n\nThe draft failed a check (${problem}). Saved the local generator's spec instead.`;
   }
 
+  const skillNote = skills.used.length
+    ? `Skills used: ${skills.used.join(", ")}${mode === "stub" ? " (local generator; the skill files were not sent to a model)" : ""}.`
+    : "Skills used: none. Disabled skills contributed only a one-line fallback.";
+  if (facts.blocked) draft.reply = `${facts.note}\n\n${draft.reply}`;
+  draft.reply = `${draft.reply}\n\n${skillNote}`;
+
   const script = createScript({
     projectId,
     title: draft.title || local.title,
@@ -194,6 +199,45 @@ export async function chat(projectId: string, message: string): Promise<{
     status: "proposed",
     source: mode === "stub" || note ? "stub" : "agent",
   });
-  addMessage({ projectId, role: "assistant", content: draft.reply, scriptId: script.id });
+  addMessage({ projectId, role: "assistant", content: draft.reply, scriptId: script.id, skills: skills.used });
   return { script, target, llm: mode };
+}
+
+export async function explainRun(runId: string): Promise<{ content: string; skills: string[] }> {
+  const run = getRun(runId);
+  if (!run) throw new Error("Unknown run");
+  const violations = listViolations(runId);
+  const skills = investigateSkillPrompt(listSkillToggles());
+  const brief = [
+    `Run ${run.id} ${run.mode} ${run.status} exit ${run.exitCode ?? "unknown"}.`,
+    run.summary,
+    run.originUrl,
+    violations.map((item) => `${item.propertySlug} at state ${item.stateIndex}: ${item.message}`).join("\n") || "No parsed violations.",
+    run.log.slice(-2000),
+  ].join("\n");
+  let content: string;
+  const llm = currentLlm();
+  if (llm.mode === "stub") {
+    content = [
+      skills.used.length
+        ? "No model is configured, so this is a short reading of the run rather than the investigating skill applied by a model."
+        : skills.text,
+      brief,
+      skills.used.length ? `Skills used: ${skills.used.join(", ")} (not sent to a model).` : "Skills used: none.",
+    ].join("\n\n");
+  } else {
+    try {
+      const answer = await completeWithLlm(
+        llm,
+        `Explain a Bombadil run for the person who owns the site. ${skills.text}`,
+        brief,
+      );
+      content = `${answer}\n\nSkills used: ${skills.used.join(", ") || "none"}.`;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "model request failed";
+      content = `The model request failed (${reason}).\n\n${brief}\n\nSkills used: ${skills.used.join(", ") || "none"}.`;
+    }
+  }
+  addMessage({ projectId: run.projectId, role: "assistant", content, skills: skills.used });
+  return { content, skills: skills.used };
 }

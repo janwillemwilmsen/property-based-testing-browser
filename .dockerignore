@@ -4,3 +4,4 @@ data
 .git
 docs/screenshots
 *.md
+!skills/**/*.md

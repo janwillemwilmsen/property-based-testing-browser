@@ -1,3 +1,4 @@
+import { redactStoredAccess } from "@/lib/access";
 import { getRun, listViolations, updateRun } from "@/lib/db";
 import { cancelRun, hasFrame, liveLog } from "@/lib/runner";
 import { isId } from "@/lib/validate";
@@ -13,7 +14,7 @@ export async function GET(_request: Request, ctx: Ctx): Promise<Response> {
   if (!run) return Response.json({ error: "Unknown run" }, { status: 404 });
   const log = liveLog(id);
   return Response.json({
-    run: { ...run, log: log ?? run.log, hasFrame: hasFrame(id) },
+    run: redactStoredAccess({ ...run, log: log ?? run.log, hasFrame: hasFrame(id) }),
     violations: listViolations(id),
   });
 }

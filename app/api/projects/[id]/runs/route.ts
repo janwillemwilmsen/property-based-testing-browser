@@ -1,3 +1,4 @@
+import { redactStoredAccess } from "@/lib/access";
 import { createRun, getProject, getRun, getScript, getTarget } from "@/lib/db";
 import { startRun } from "@/lib/runner";
 import { isId, parseTimeLimit } from "@/lib/validate";
@@ -14,6 +15,7 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       scriptId?: string;
       timeLimit?: string;
       parentRunId?: string;
+      headless?: boolean;
     };
     if (body.mode === "reproduce") {
       if (!body.parentRunId || !isId(body.parentRunId)) {
@@ -36,9 +38,12 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
         allowUrl: parent.allowUrl,
         specSnapshot: parent.specSnapshot,
         parentRunId: parent.id,
+        headers: parent.headers,
+        cookies: parent.cookies,
+        headless: parent.headless,
       });
       startRun(run, parent.tracePath);
-      return Response.json({ run }, { status: 201 });
+      return Response.json({ run: redactStoredAccess(run) }, { status: 201 });
     }
 
     if (!body.targetId || !isId(body.targetId)) {
@@ -47,6 +52,7 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
     if (!body.scriptId || !isId(body.scriptId)) {
       return Response.json({ error: "Choose a script to run" }, { status: 400 });
     }
+    const project = getProject(id);
     const target = getTarget(body.targetId);
     const script = getScript(body.scriptId);
     if (!target || target.projectId !== id || !script || script.projectId !== id) {
@@ -63,6 +69,9 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       allowUrl: target.allowUrl,
       specSnapshot: script.code,
       parentRunId: null,
+      headers: project?.headers ?? [],
+      cookies: project?.cookies ?? [],
+      headless: body.headless === undefined ? project?.headless !== false : body.headless,
     });
     try {
       startRun(run, null);
@@ -72,7 +81,7 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       updateRun(run.id, { status: "failed", summary: message, finished_at: new Date().toISOString() });
       return Response.json({ error: message }, { status: 409 });
     }
-    return Response.json({ run }, { status: 201 });
+    return Response.json({ run: redactStoredAccess(run) }, { status: 201 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not start the run";
     return Response.json({ error: message }, { status: 400 });

@@ -1,4 +1,5 @@
-import { deleteProject, getProject, listMessages, listRuns, listScripts, listTargets } from "@/lib/db";
+import { publicAccess, normalizeAccess, redactStoredAccess } from "@/lib/access";
+import { deleteProject, getProject, listMessages, listRuns, listScripts, listTargets, updateProjectAccess } from "@/lib/db";
 import { isId } from "@/lib/validate";
 
 export const dynamic = "force-dynamic";
@@ -10,13 +11,39 @@ export async function GET(_request: Request, ctx: Ctx): Promise<Response> {
   if (!isId(id)) return Response.json({ error: "Unknown project" }, { status: 404 });
   const project = getProject(id);
   if (!project) return Response.json({ error: "Unknown project" }, { status: 404 });
+  const access = publicAccess(project);
   return Response.json({
-    project,
+    project: {
+      ...project,
+      headers: access.headers,
+      cookies: access.cookies.map((cookie) => cookie.hint),
+      headless: access.headless,
+    },
     targets: listTargets(id),
     scripts: listScripts(id),
     messages: listMessages(id),
-    runs: listRuns(id).slice(0, 20),
+    runs: listRuns(id).slice(0, 20).map(redactStoredAccess),
   });
+}
+
+export async function PATCH(request: Request, ctx: Ctx): Promise<Response> {
+  try {
+    const { id } = await ctx.params;
+    const project = isId(id) ? getProject(id) : null;
+    if (!project) return Response.json({ error: "Unknown project" }, { status: 404 });
+    const body = (await request.json()) as {
+      headers?: { name?: string; value?: string; keep?: boolean }[];
+      cookies?: { value?: string; keep?: boolean; index?: number }[];
+      headless?: boolean;
+    };
+    const access = normalizeAccess(body, project);
+    updateProjectAccess(id, access);
+    const saved = getProject(id);
+    return Response.json({ project: saved ? { ...saved, ...publicAccess(saved), cookies: publicAccess(saved).cookies } : null });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not save access settings";
+    return Response.json({ error: message }, { status: 400 });
+  }
 }
 
 export async function DELETE(_request: Request, ctx: Ctx): Promise<Response> {

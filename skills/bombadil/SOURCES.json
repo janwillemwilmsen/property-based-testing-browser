@@ -1,0 +1,42 @@
+{
+  "bombadilCommit": "79258b750bd826287411b158261ecaea2f01ae1a",
+  "hegelSkillCommit": "88dc42e0751539d8c68208a8210f70f34f3e275d",
+  "hegelUpstreamNote": "Compared skills/hegel in hegeldev/hegel-skill at 88dc42e0751539d8c68208a8210f70f34f3e275d with Bombadil's .agents/skills/hegel at the commit above. SKILL.md and every file under techniques/ are identical. The Bombadil copy also includes LICENSE. Nothing from hegel-skill was copied on top.",
+  "skills": [
+    {
+      "id": "writing-bombadil-specifications",
+      "sourceUrl": "https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills/writing-bombadil-specifications",
+      "commit": "79258b750bd826287411b158261ecaea2f01ae1a",
+      "guideUrl": "https://github.com/antithesishq/bombadil/blob/79258b750bd826287411b158261ecaea2f01ae1a/lib/bombadil-cli/src/skills/writing-specifications.md",
+      "defaultEnabled": true
+    },
+    {
+      "id": "investigating-bombadil-failures",
+      "sourceUrl": "https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills/investigating-bombadil-failures",
+      "commit": "79258b750bd826287411b158261ecaea2f01ae1a",
+      "guideUrl": "https://github.com/antithesishq/bombadil/blob/79258b750bd826287411b158261ecaea2f01ae1a/lib/bombadil-cli/src/skills/investigating-failures.md",
+      "defaultEnabled": true
+    },
+    {
+      "id": "fuzzing-with-bombadil",
+      "sourceUrl": "https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills/fuzzing-with-bombadil",
+      "commit": "79258b750bd826287411b158261ecaea2f01ae1a",
+      "guideUrl": "https://github.com/antithesishq/bombadil/blob/79258b750bd826287411b158261ecaea2f01ae1a/lib/bombadil-cli/src/skills/fuzzing.md",
+      "defaultEnabled": true
+    },
+    {
+      "id": "hegel",
+      "sourceUrl": "https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills/hegel",
+      "commit": "79258b750bd826287411b158261ecaea2f01ae1a",
+      "upstreamUrl": "https://github.com/hegeldev/hegel-skill/tree/88dc42e0751539d8c68208a8210f70f34f3e275d/skills/hegel",
+      "upstreamCommit": "88dc42e0751539d8c68208a8210f70f34f3e275d",
+      "defaultEnabled": true
+    },
+    {
+      "id": "hegel-review",
+      "sourceUrl": "https://github.com/antithesishq/bombadil/tree/79258b750bd826287411b158261ecaea2f01ae1a/.agents/skills/hegel-review",
+      "commit": "79258b750bd826287411b158261ecaea2f01ae1a",
+      "defaultEnabled": false
+    }
+  ]
+}
