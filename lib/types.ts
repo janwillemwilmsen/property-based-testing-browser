@@ -1,5 +1,7 @@
 export type LlmMode = "anthropic" | "openai" | "compatible" | "stub";
 
+export type UserAgentMode = "chrome" | "bombadil" | "custom";
+
 export type HeaderPair = { name: string; value: string };
 
 export type Project = {
@@ -10,6 +12,10 @@ export type Project = {
   headers: HeaderPair[];
   cookies: string[];
   headless: boolean;
+  userAgentMode: UserAgentMode;
+  userAgent: string;
+  userAgentChrome?: string;
+  userAgentHeadless?: string;
   targetCount?: number;
   scriptCount?: number;
   runCount?: number;
@@ -75,6 +81,8 @@ export type Run = {
   headers: HeaderPair[];
   cookies: string[];
   headless: boolean;
+  userAgentMode: UserAgentMode;
+  userAgent: string;
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;

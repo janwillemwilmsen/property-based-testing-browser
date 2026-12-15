@@ -41,6 +41,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
         headers: parent.headers,
         cookies: parent.cookies,
         headless: parent.headless,
+        userAgentMode: parent.userAgentMode,
+        userAgent: parent.userAgent,
       });
       startRun(run, parent.tracePath);
       return Response.json({ run: redactStoredAccess(run) }, { status: 201 });
@@ -72,6 +74,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       headers: project?.headers ?? [],
       cookies: project?.cookies ?? [],
       headless: body.headless === undefined ? project?.headless !== false : body.headless,
+      userAgentMode: project?.userAgentMode ?? "chrome",
+      userAgent: project?.userAgent ?? "",
     });
     try {
       startRun(run, null);

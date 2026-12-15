@@ -66,6 +66,7 @@ With nothing configured, the chat still inspects the page and saves a spec from 
 - Chat that inspects the page in Chrome (or with a plain HTTP fetch if Chrome is busy) and saves a spec you can edit, accept, or reject.
 - A run starts `bombadil browser test --no-sandbox` against the saved URL and the saved spec. Headless is the default (`--headless`). Uncheck Headless to omit that flag and pass `--chrome-variant full`. The log streams into the page. While the run is going, the app polls Chrome’s DevTools port and shows JPEG frames. Live view works in both modes.
 - Extra HTTP headers (`Name=value`) and cookies (`name=value` or a full `Set-Cookie` line) are stored per project and passed as `--header` and `--cookie`, including on reproduce. Page inspection sends the same values, both through Chrome DevTools and through the fetch fallback. Secret-looking header values and every cookie are masked in the UI and in the logged command.
+- Each project has a User-Agent preset: real Chrome for this install (the default), Bombadil’s own Chrome string, or a custom string. Bombadil 0.8.1 has no user-agent flag, so the app passes Chrome’s `--user-agent` through `scripts/chrome-wrapper.sh` for both headless and headed runs. That changes `navigator.userAgent` as well as the HTTP header. The run log prints the effective string. Accept-Language stays `en-US,en;q=0.9`. `sec-ch-ua` already names Google Chrome in both modes; a custom string does not rewrite those client hints.
 - After the run, `bombadil trace --json` fills in states, screenshots, and violations. Exit code 2 is “violations found”, not a crash.
 - Reproduce reruns Bombadil with `--reproduce` on that trace and the same spec snapshot, including the headers, cookies, and headless choice from that run.
 - A Skills page lists the vendored Bombadil skills. Each reply names the skills that were added to the prompt. The local generator still writes a spec when no model is configured, and says the skill files were not sent to a model.
@@ -107,7 +108,9 @@ When a skill is disabled, the prompt keeps a one-line fallback instead of the fi
 
 Project settings has an Access section: any number of headers (`Name=value`, up to 20) and cookies (`name=value` or a `Set-Cookie` line, up to 20), plus the Headless checkbox. Save them before a run. A blank secret field on save keeps the stored value.
 
-The best fix for a CloudFront or WAF block is a rule from the site owner that allows a secret header. The second option is an `aws-waf-token` cookie copied from a real browser. That cookie expires. If inspection or a run comes back as a CloudFront 403 or a challenge page, the app says so and points at these settings.
+The best fix for a CloudFront or WAF block is a rule from the site owner that allows a secret header. The second option is an `aws-waf-token` cookie copied from a real browser. That cookie expires. If inspection or a run comes back as a CloudFront 403 or a challenge page, the message includes the User-Agent, headers, and cookies that were sent. Header and cookie values are masked.
+
+Headless Chrome puts `HeadlessChrome/<major>.0.0.0` in both the HTTP header and `navigator.userAgent`. Headed Chrome uses `Chrome/` in that same spot. On Chrome 157, those strings were `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36` and the same line with `Chrome/157.0.0.0`. The fetch fallback used to send `Bench/0.1 (Bombadil property workbench)`. New and existing projects default to the real Chrome string, with `HeadlessChrome` replaced by `Chrome`. The inspection browser is headless; the preset is applied with `Network.setUserAgentOverride` so `navigator.userAgent` matches. Bombadil default leaves each browser’s own string in place.
 
 ## Headed Chrome
 
@@ -115,11 +118,13 @@ Headless stays on unless you uncheck it for the project or for that run. Headed 
 
 On Linux with no display, the app starts Xvfb (`Xvfb :99 -screen 0 1280x1024x24`) and sets `DISPLAY` for that Bombadil process. Install `xvfb` on the host (`apt install xvfb`). The Docker image already includes it. `BENCH_TRUST_DISPLAY=1` uses your current `DISPLAY` instead. `BENCH_XVFB_DISPLAY` picks a different screen number.
 
-Bombadil waits until Chrome prints `DevTools listening on …` on stderr. Headed Chrome on Xvfb does not print that line unless it uses the X11 ozone platform and skips the first-run dialog. `scripts/chrome-wrapper.sh` is the `CHROME` binary for headed runs: it execs the real Chrome with `--ozone-platform=x11`, `--disable-gpu`, `--no-first-run`, and `--no-default-browser-check`. Live view and Inspect use the same DevTools port and the saved trace, in both modes.
+Bombadil waits until Chrome prints `DevTools listening on …` on stderr. Headed Chrome on Xvfb does not print that line unless it uses the X11 ozone platform and skips the first-run dialog. `scripts/chrome-wrapper.sh` is the `CHROME` binary for every run. It execs the real Chrome, adds `--user-agent` when a preset asks for one, and on Linux headed runs adds `--ozone-platform=x11`, `--disable-gpu`, `--no-first-run`, and `--no-default-browser-check`. Xvfb is started only on Linux. Live view and Inspect use the same DevTools port and the saved trace, in both modes.
+
+In Docker, headed Chrome draws on Xvfb inside the container. No window appears on the Windows desktop. Use the live view on the run page.
 
 ## Windows (Docker Desktop)
 
-Bombadil has no Windows binary. Docker Desktop runs the Linux image, including Node, Google Chrome, and Bombadil.
+`@antithesishq/bombadil` 0.8.1 ships `linux-x64`, `linux-arm64`, and `darwin-arm64` only. The launcher exits with `bombadil: unsupported platform win32-x64` on Windows. There is no native `npm install` / `npm run dev` path that can open a real Chrome window on the Windows desktop, including with Node 24. Docker Desktop runs the Linux image, including Node, Google Chrome, Bombadil, and Xvfb.
 
 1. Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) and turn on the WSL2 backend. Start Docker Desktop and wait until it says it is running.
 2. Clone the repo. Prefer cloning inside WSL (`~/src/...`) so Git keeps LF line endings. If you clone with Git for Windows, this repo’s `.gitattributes` forces LF for text files. If a build fails with a script error that mentions `^M` or `/bin/sh`, run `git config core.autocrlf input`, delete the checkout, and clone again.
@@ -136,7 +141,7 @@ Then open http://localhost:3000 .
 - The app listens on `0.0.0.0:3000` inside the container. Docker Desktop publishes it as `localhost:3000` on Windows.
 - Bombadil Inspect listens on `0.0.0.0:1073` inside the container and is published as `localhost:1073`. The run page embeds that address. If the frame is empty, use “Open in a new tab”.
 - The database, saved keys, specs, traces, skill toggles, and the inspection Chrome profile live in the `bench-data` volume, mounted at `/app/data`. The vendored skills are in the image under `/app/skills`. A GitHub refresh writes into the volume at `/app/data/skills-refresh`.
-- Headed Chrome does not need a Windows display. The image includes Xvfb, and the app starts it when Headless is off.
+- Headed Chrome does not open a window on the Windows desktop. The image includes Xvfb, and the app starts it when Headless is off. Watch the browser in the live view. The checkbox in project settings says the same thing.
 
 Stop the app with `Ctrl+C`, then:
 

@@ -22,6 +22,8 @@ function chromeBinary(): string {
     "/usr/local/bin/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;

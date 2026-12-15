@@ -7,5 +7,7 @@ test("headed Chrome wrapper uses X11 and skips the first-run dialog", () => {
   assert.match(text, /--ozone-platform=x11/);
   assert.match(text, /--no-first-run/);
   assert.match(text, /--disable-gpu/);
+  assert.match(text, /BENCH_USER_AGENT/);
+  assert.match(text, /--user-agent/);
   assert.match(text, /\bexec\b/);
 });

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Header from "@/components/Header";
-import type { ProjectDetail, Script } from "@/lib/types";
+import type { Project, ProjectDetail, Script, UserAgentMode } from "@/lib/types";
 import { propertyNames } from "@/lib/validate";
 
 function shortTime(iso: string): string {
@@ -25,12 +25,33 @@ export default function Workspace({ projectId }: { projectId: string }) {
   const [targetId, setTargetId] = useState("");
   const [timeLimit, setTimeLimit] = useState("20s");
   const [headless, setHeadless] = useState(true);
+  const [uaMode, setUaMode] = useState<UserAgentMode>("chrome");
+  const [uaCustom, setUaCustom] = useState("");
+  const [uaChrome, setUaChrome] = useState("");
+  const [uaHeadless, setUaHeadless] = useState("");
   const [headerRows, setHeaderRows] = useState<{ name: string; value: string; secret: boolean; hint: string }[]>([]);
   const [cookieRows, setCookieRows] = useState<{ hint: string; value: string }[]>([]);
   const [accessLoaded, setAccessLoaded] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
 
-  async function load(selectScript?: string) {
+  function applyAccess(project: Project) {
+    const headers = project.headers as { name: string; value: string; secret?: boolean }[];
+    setAccessLoaded(project.id);
+    setHeadless(project.headless === false ? false : true);
+    setUaMode(project.userAgentMode ?? "chrome");
+    setUaCustom(project.userAgent ?? "");
+    setUaChrome(project.userAgentChrome ?? "");
+    setUaHeadless(project.userAgentHeadless ?? "");
+    setHeaderRows(headers.map((header) => ({
+      name: header.name,
+      value: header.secret ? "" : header.value,
+      secret: Boolean(header.secret),
+      hint: header.value,
+    })));
+    setCookieRows((project.cookies ?? []).map((hint) => ({ hint, value: "" })));
+  }
+
+  async function load(selectScript?: string, refreshAccess = false) {
     const response = await fetch(`/api/projects/${projectId}`, { cache: "no-store" });
     const body = await response.json();
     if (!response.ok) {
@@ -38,6 +59,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
       return;
     }
     setData(body);
+    if (refreshAccess) applyAccess(body.project);
     if (selectScript) setSelectedId(selectScript);
   }
 
@@ -59,18 +81,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
     setCode(selected.code);
   }
   if (!selectedId && data?.scripts[0]) setSelectedId(data.scripts[0].id);
-  if (data && data.project.id !== accessLoaded) {
-    const headers = data.project.headers as { name: string; value: string; secret?: boolean }[];
-    setAccessLoaded(data.project.id);
-    setHeadless(data.project.headless !== false);
-    setHeaderRows(headers.map((header) => ({
-      name: header.name,
-      value: header.secret ? "" : header.value,
-      secret: Boolean(header.secret),
-      hint: header.value,
-    })));
-    setCookieRows((data.project.cookies ?? []).map((hint) => ({ hint, value: "" })));
-  }
+  if (data && data.project.id !== accessLoaded) applyAccess(data.project);
   const targetOk = data?.targets.some((target) => target.id === targetId) ?? false;
   if (data && data.targets.length && !targetOk) setTargetId(data.targets[data.targets.length - 1].id);
 
@@ -81,6 +92,8 @@ export default function Workspace({ projectId }: { projectId: string }) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         headless,
+        userAgentMode: uaMode,
+        userAgent: uaCustom,
         headers: headerRows.filter((row) => row.name.trim()).map((row) => (
           row.secret && !row.value ? { name: row.name, keep: true } : { name: row.name, value: row.value }
         )),
@@ -94,8 +107,8 @@ export default function Workspace({ projectId }: { projectId: string }) {
       setError(body.error ?? "Could not save access settings");
       return;
     }
-    setAccessLoaded("");
-    await load();
+    if (typeof body.project?.headless === "boolean") setHeadless(body.project.headless);
+    await load(undefined, true);
   }
 
   async function addUrl(event: React.FormEvent) {
@@ -261,10 +274,25 @@ export default function Workspace({ projectId }: { projectId: string }) {
 
           <h2>Access</h2>
           <p className="hint">{`The best fix for a CloudFront or WAF block is a rule from the site owner that allows a secret header. Otherwise paste an aws-waf-token cookie from a real browser. That cookie expires.`}</p>
+          <label>
+            User-Agent
+            <select value={uaMode} onChange={(event) => setUaMode(event.target.value as UserAgentMode)}>
+              <option value="chrome">Real Chrome (this install)</option>
+              <option value="bombadil">Bombadil default</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          {uaMode === "custom" ? (
+            <textarea value={uaCustom} aria-label="Custom user agent" rows={3} onChange={(event) => setUaCustom(event.target.value)} placeholder="Mozilla/5.0 ..." />
+          ) : (
+            <p className="hint">{uaMode === "bombadil" ? (headless ? uaHeadless : uaChrome) : uaChrome}</p>
+          )}
+          <p className="hint">Headless Chrome sends HeadlessChrome in its User-Agent. The real Chrome preset replaces that token. Accept-Language stays en-US. sec-ch-ua already says Google Chrome; a custom string does not rewrite those client hints.</p>
           <label className="check">
             <input type="checkbox" checked={headless} onChange={(event) => setHeadless(event.target.checked)} />
             Headless
           </label>
+          <p className="hint">In Docker this runs on a virtual display inside the container. No Chrome window opens on Windows. Watch the live view. Bombadil 0.8.1 has no Windows binary, so a native Windows run cannot open a real window either.</p>
           {headerRows.map((row, index) => (
             <div className="row" key={`h-${index}`}>
               <input value={row.name} aria-label="Header name" onChange={(event) => setHeaderRows((rows) => rows.map((item, i) => i === index ? { ...item, name: event.target.value } : item))} placeholder="Header" />

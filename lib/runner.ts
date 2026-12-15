@@ -5,6 +5,7 @@ import { browserTestArgs, detectWaf, type AccessSettings } from "./access";
 import { bombadilBin } from "./bombadil";
 import { chromePath } from "./chrome";
 import { ensureDisplay } from "./display";
+import { readChromeVersion, resolveUserAgent } from "./ua";
 import { CdpPage, listTargets, pickPage } from "./cdp";
 import { getRun, updateRun, replaceViolations } from "./db";
 import { readTrace } from "./trace";
@@ -177,6 +178,18 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
   fs.mkdirSync(path.dirname(specPath(runId)), { recursive: true });
   fs.writeFileSync(specPath(runId), run.specSnapshot);
   const output = tracePath(runId);
+  if (process.platform === "win32") {
+    const message = "Bombadil 0.8.1 has no Windows binary (linux-x64, linux-arm64, and darwin-arm64 only). Use the Docker image. Headed mode inside Docker runs on Xvfb, so no Chrome window opens on the Windows desktop. Watch the live view.";
+    appendLog(runId, active, `${message}\n`);
+    updateRun(runId, {
+      status: "failed",
+      summary: message,
+      log: active.log,
+      finished_at: new Date().toISOString(),
+    });
+    actives().delete(runId);
+    return;
+  }
   let chrome = "";
   try {
     chrome = chromePath();
@@ -195,6 +208,8 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     headers: run.headers,
     cookies: run.cookies,
     headless: run.headless,
+    userAgentMode: run.userAgentMode,
+    userAgent: run.userAgent,
   };
   const built = browserTestArgs({
     originUrl: run.originUrl,
@@ -206,12 +221,24 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     access,
   });
   const args = built.args;
-  appendLog(runId, active, `${built.logLine}\n`);
+  const ua = resolveUserAgent({
+    mode: access.userAgentMode,
+    custom: access.userAgent,
+    headless: access.headless,
+    versionText: readChromeVersion(chrome),
+  });
+  appendLog(runId, active, `${built.logLine}\nUser-Agent: ${ua.effective || "(unset)"}${ua.override ? "" : " (no override)"}\n${ua.note}\n`);
   let display = process.env.DISPLAY;
   if (!access.headless) {
     try {
       display = await ensureDisplay();
-      appendLog(runId, active, `Headed Chrome on DISPLAY=${display}\n`);
+      appendLog(
+        runId,
+        active,
+        display
+          ? `Headed Chrome on DISPLAY=${display}. In Docker this is a virtual display inside the container. No window opens on the host. Watch the live view.\n`
+          : "Headed Chrome on this machine's display.\n",
+      );
     } catch (error) {
       appendLog(runId, active, `${error instanceof Error ? error.message : "No display"}\n`);
       updateRun(runId, {
@@ -241,8 +268,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     env: {
       ...process.env,
       NO_COLOR: "1",
-      CHROME: access.headless ? chrome : path.join(process.cwd(), "scripts", "chrome-wrapper.sh"),
+      CHROME: path.join(process.cwd(), "scripts", "chrome-wrapper.sh"),
       BENCH_CHROME_BIN: chrome,
+      BENCH_USER_AGENT: ua.override,
       ...(display ? { DISPLAY: display } : {}),
     },
   });
@@ -307,7 +335,11 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     appendLog(runId, active, "\nBombadil did not write a trace file.\n");
   }
 
-  const blocked = detectWaf({ body: active.log, status: /403/.test(active.log) ? 403 : undefined });
+  const blocked = detectWaf({
+    body: active.log,
+    status: /403/.test(active.log) ? 403 : undefined,
+    sent: { userAgent: ua.effective, headers: access.headers, cookies: access.cookies },
+  });
   const status = active.cancelled ? "cancelled" : exitCode === 1 ? "failed" : "done";
   const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, violationCount);
   updateRun(runId, {

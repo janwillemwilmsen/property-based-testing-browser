@@ -11,7 +11,8 @@ function displayReady(display: string): boolean {
   return fs.existsSync(`/tmp/.X11-unix/X${number}`);
 }
 
-export async function ensureDisplay(): Promise<string> {
+export async function ensureDisplay(): Promise<string | undefined> {
+  if (process.platform !== "linux") return process.env.DISPLAY;
   if (process.env.BENCH_TRUST_DISPLAY === "1" && process.env.DISPLAY) return process.env.DISPLAY;
   if (globalDisplay.__benchDisplay && displayReady(globalDisplay.__benchDisplay)) {
     return globalDisplay.__benchDisplay;
