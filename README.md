@@ -140,7 +140,8 @@ Then open http://localhost:3000 .
 
 - The app listens on `0.0.0.0:3000` inside the container. Docker Desktop publishes it as `localhost:3000` on Windows.
 - Bombadil Inspect listens on `0.0.0.0:1073` inside the container and is published as `localhost:1073`. The run page embeds that address. If the frame is empty, use “Open in a new tab”.
-- The database, saved keys, specs, traces, skill toggles, and the inspection Chrome profile live in the `bench-data` volume, mounted at `/app/data`. The vendored skills are in the image under `/app/skills`. A GitHub refresh writes into the volume at `/app/data/skills-refresh`.
+- The database, saved keys, specs, traces, and skill toggles live in the `bench-data` volume, mounted at `/app/data`. The vendored skills are in the image under `/app/skills`. A GitHub refresh writes into the volume at `/app/data/skills-refresh`.
+- The inspection Chrome profile is a throwaway directory under the container’s `/tmp` (`bench-chrome-profile`), not in the volume. A recreated container used to keep `SingletonLock` from the previous hostname and Chrome exited with code 21. On startup, and again before launch, the app removes that lock when it names another host, a dead PID, or a Chrome this process did not start. If Chrome still exits 21, the app clears the lock and retries once. Bombadil’s own Chrome profile is a temporary directory it deletes when the run ends. A stale Xvfb lock such as `/tmp/.X99-lock` is removed on startup when the recorded PID is not running.
 - Headed Chrome does not open a window on the Windows desktop. The image includes Xvfb, and the app starts it when Headless is off. Watch the browser in the live view. The checkbox in project settings says the same thing.
 
 Stop the app with `Ctrl+C`, then:

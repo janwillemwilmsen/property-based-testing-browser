@@ -23,6 +23,8 @@ Follow-up on the same date: a Skills page vendors Bombadil’s `.agents/skills` 
 
 Later the same day: saving Headless unchecked stays unchecked. Projects default to a real Chrome User-Agent (`HeadlessChrome` replaced by `Chrome`), passed through Chrome’s `--user-agent` because Bombadil 0.8.1 has no flag for it. Bombadil still has no Windows binary, so headed mode in Docker stays on Xvfb.
 
+The inspection Chrome profile moved out of the `bench-data` volume. A new container’s hostname no longer trips a stale `SingletonLock` left by the previous container. Stale Xvfb locks are cleared the same way.
+
 Next: Eve or a kept-simple model loop on Node 24, then the property library and spec compiler from section 4, then shrink.
 
 Date: 2026-11-23. Versions researched: Bombadil v0.8.0, Eve (beta, npm `eve`), agent-browser (Rust CLI, npm `agent-browser`, with a `@agent-browser/eve` extension). The proof of concept above uses Bombadil 0.8.1.
