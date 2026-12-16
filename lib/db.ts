@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { headlessFromStored, type UserAgentMode } from "./access";
+import { allowPatterns, type Scope } from "./scope";
 import { emptySettings, type LlmSettings } from "./llm";
 import type {
+  RunResults,
   ChatMessage,
   Project,
   Run,
@@ -123,6 +125,11 @@ function database(): Database.Database {
     ensureColumn(db, "projects", "headless", "INTEGER NOT NULL DEFAULT 1");
     ensureColumn(db, "projects", "user_agent_mode", "TEXT NOT NULL DEFAULT 'chrome'");
     ensureColumn(db, "projects", "user_agent", "TEXT NOT NULL DEFAULT ''");
+    // Saved URLs from before these columns get the safe choices as well.
+    ensureColumn(db, "targets", "page_only", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn(db, "targets", "allow_submit", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(db, "targets", "final_url", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "runs", "results_json", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "runs", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "headless", "INTEGER NOT NULL DEFAULT 1");
@@ -169,12 +176,17 @@ function mapProject(row: Record<string, unknown>): Project {
 }
 
 function mapTarget(row: Record<string, unknown>): Target {
+  const pageOnly = Number(row.page_only ?? 1) !== 0;
+  const finalUrl = String(row.final_url ?? "");
   return {
     id: String(row.id),
     projectId: String(row.project_id),
     name: String(row.name),
     originUrl: String(row.origin_url),
-    allowUrl: String(row.allow_url),
+    finalUrl,
+    allowUrl: allowPatterns(String(row.origin_url), pageOnly, finalUrl),
+    pageOnly,
+    allowSubmit: Number(row.allow_submit ?? 0) !== 0,
     createdAt: String(row.created_at),
   };
 }
@@ -213,6 +225,12 @@ function mapRun(row: Record<string, unknown>): Run {
   } catch {
     states = [];
   }
+  let results: RunResults | null = null;
+  try {
+    if (row.results_json) results = JSON.parse(String(row.results_json)) as RunResults;
+  } catch {
+    results = null;
+  }
   return {
     id: String(row.id),
     projectId: String(row.project_id),
@@ -240,6 +258,7 @@ function mapRun(row: Record<string, unknown>): Run {
     finishedAt: row.finished_at ? String(row.finished_at) : null,
     createdAt: String(row.created_at),
     states,
+    results,
   };
 }
 
@@ -328,6 +347,24 @@ export function createTarget(input: {
     )
     .run(row);
   return mapTarget(row);
+}
+
+export function updateTarget(
+  projectId: string,
+  id: string,
+  patch: Partial<Scope> & { finalUrl?: string },
+): Target | null {
+  const current = getTarget(id);
+  if (!current || current.projectId !== projectId) return null;
+  database()
+    .prepare(`UPDATE targets SET page_only = ?, allow_submit = ?, final_url = ? WHERE id = ?`)
+    .run(
+      (patch.pageOnly ?? current.pageOnly) ? 1 : 0,
+      (patch.allowSubmit ?? current.allowSubmit) ? 1 : 0,
+      patch.finalUrl ?? current.finalUrl,
+      id,
+    );
+  return getTarget(id);
 }
 
 export function deleteTarget(projectId: string, id: string): void {
@@ -570,6 +607,7 @@ const RUN_PATCH = new Set([
   "summary",
   "state_count",
   "states_json",
+  "results_json",
   "live_url",
   "finished_at",
 ]);

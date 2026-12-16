@@ -1,42 +1,11 @@
 import { cookiePair, detectWaf, type AccessSettings } from "./access";
-import type { PageFacts } from "./types";
+import type { FieldFact, PageFacts, Revealed } from "./types";
 import { debuggerBase } from "./cdp";
 import { CdpPage } from "./cdp";
 import { chromePath, ensureChrome } from "./chrome";
+import { FACTS_EXPRESSION, REVEAL_CANDIDATES, clickExpression, pageStateExpression } from "./facts-expression";
 import { hasActiveRun } from "./runner";
 import { ACCEPT_LANGUAGE, readChromeVersion, resolveUserAgent, userAgentMetadata, type UaDecision } from "./ua";
-
-const FACTS_EXPRESSION = `(() => {
-  const links = [...document.querySelectorAll("a[href]")];
-  let sameOriginLinks = 0;
-  for (const anchor of links) {
-    try {
-      const url = new URL(anchor.href, location.href);
-      if (url.hostname === location.hostname && url.pathname !== location.pathname) sameOriginLinks += 1;
-    } catch {}
-  }
-  const h1s = [...document.querySelectorAll("h1")]
-    .map((el) => (el.textContent || "").trim())
-    .filter(Boolean)
-    .slice(0, 6);
-  return {
-    title: document.title || "",
-    lang: document.documentElement.lang || "",
-    h1s,
-    h1Count: document.querySelectorAll("h1").length,
-    bodyTextLength: (document.body && document.body.innerText ? document.body.innerText : "").trim().length,
-    bodySample: (document.body && document.body.innerText ? document.body.innerText : "").trim().slice(0, 400),
-    formCount: document.forms.length,
-    inputCount: document.querySelectorAll("input, textarea, select").length,
-    linkCount: links.length,
-    sameOriginLinks,
-    buttonTexts: [...document.querySelectorAll("button")]
-      .map((button) => (button.innerText || "").trim())
-      .filter(Boolean)
-      .slice(0, 8),
-    finalUrl: location.href,
-  };
-})()`;
 
 function emptyFacts(url: string, note: string): PageFacts {
   return {
@@ -53,6 +22,9 @@ function emptyFacts(url: string, note: string): PageFacts {
     linkCount: 0,
     sameOriginLinks: 0,
     buttonTexts: [],
+    fields: [],
+    submitTexts: [],
+    revealed: [],
     inspectedVia: "none",
     note,
   };
@@ -107,6 +79,9 @@ export function factsFromHtml(url: string, html: string, note: string): PageFact
     linkCount,
     sameOriginLinks,
     buttonTexts: [],
+    fields: [],
+    submitTexts: [],
+    revealed: [],
     inspectedVia: "fetch",
     note,
   };
@@ -189,7 +164,112 @@ async function openTarget(url: string): Promise<{ id: string; webSocketDebuggerU
   return { id: body.id, webSocketDebuggerUrl: body.webSocketDebuggerUrl };
 }
 
-async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDecision): Promise<PageFacts> {
+/**
+ * Waits until the page stops changing, for at most six seconds. Apps that
+ * render in the browser often have no form yet when the document is ready.
+ */
+export async function settle(page: CdpPage, maxMs = 6_000): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  let previous = "";
+  let same = 0;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const result = (await page.send("Runtime.evaluate", {
+      expression: `document.readyState + document.querySelectorAll("*").length + ":" + (document.body ? document.body.innerText.trim().length : 0)`,
+      returnByValue: true,
+    })) as { result?: { value?: string } };
+    const current = String(result.result?.value ?? "");
+    same = current === previous && !current.endsWith(":0") ? same + 1 : 0;
+    if (same >= 2) return;
+    previous = current;
+  }
+}
+
+export async function evaluate<T>(page: CdpPage, expression: string): Promise<T | undefined> {
+  const result = (await page.send("Runtime.evaluate", { expression, returnByValue: true })) as { result?: { value?: T } };
+  return result.result?.value;
+}
+
+export async function openPage(page: CdpPage, url: string): Promise<void> {
+  await page.send("Page.navigate", { url });
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    const ready = await evaluate<string>(page, "document.readyState");
+    if (ready === "complete" || ready === "interactive") break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  await settle(page);
+}
+
+type PageState = { place: string; dialogs: string[]; fields: FieldFact[]; buttons: string[] };
+
+/**
+ * Clicks a few buttons, one at a time, to see the fields that they show: a
+ * dialog, a next step, an expanded section. It skips links, submit buttons and
+ * buttons that sound like they buy, send, delete or sign out, and it fills in
+ * nothing. The page is loaded again after every click that changed it.
+ */
+async function revealHidden(page: CdpPage, facts: PageFacts): Promise<Revealed[]> {
+  const found: Revealed[] = [];
+  const deadline = Date.now() + 60_000;
+  const key = (field: FieldFact) => `${field.type}|${field.selector}|${field.label}`;
+  try {
+    // Cookie walls and chat widgets often appear by themselves after a few
+    // seconds. Wait for them, so that they are not taken for the result of a click.
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await settle(page, 3_000);
+    const start = await evaluate<PageState>(page, pageStateExpression);
+    const names = (await evaluate<string[]>(page, REVEAL_CANDIDATES)) ?? [];
+    for (const name of names) {
+      if (Date.now() > deadline) break;
+      const before = await evaluate<PageState>(page, pageStateExpression);
+      if (!before || !start) break;
+      const usual = [start, before];
+      const known = new Set(usual.flatMap((state) => state.fields.map(key)));
+      const newDialogs = (state: PageState) => state.dialogs.filter((text) => !usual.some((item) => item.dialogs.includes(text)));
+      const changed = (state: PageState) =>
+        state.place !== before.place || newDialogs(state).length > 0 || state.fields.some((field) => !known.has(key(field)));
+      let after: PageState | undefined;
+      try {
+        if (!(await evaluate<boolean>(page, clickExpression(name)))) continue;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await settle(page, 2_500);
+        after = await evaluate<PageState>(page, pageStateExpression);
+      } catch {
+        // An alert or confirm blocks the page until somebody answers it.
+        await page.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => undefined);
+      }
+      if (!after) {
+        await openPage(page, facts.finalUrl);
+        continue;
+      }
+      if (!changed(after)) {
+        // A server-rendered page shows its buttons before they work.
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        await evaluate<boolean>(page, clickExpression(name)).catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await settle(page, 2_500);
+        after = (await evaluate<PageState>(page, pageStateExpression).catch(() => undefined)) ?? after;
+      }
+      const fields = after.fields.filter((field) => !known.has(key(field)));
+      const leavesPage = after.place !== before.place;
+      const dialog = newDialogs(after).join(" | ");
+      if (leavesPage) found.push({ button: name, leavesPage, dialog: "", fields: [], buttons: [] });
+      else if (fields.length || dialog) {
+        const buttons = after.buttons.filter((button) => !usual.some((state) => state.buttons.includes(button))).slice(0, 8);
+        found.push({ button: name, leavesPage, dialog, fields, buttons });
+      }
+      if (leavesPage || fields.length || dialog) await openPage(page, facts.finalUrl);
+    }
+  } catch {
+    // This step only adds evidence. Without it, the inspection is still valid.
+  }
+  return found;
+}
+
+/** Opens a tab with the access settings of the project, and closes it after. */
+export async function withPage<T>(url: string, access: AccessSettings, use: (page: CdpPage) => Promise<T>): Promise<T> {
+  const ua = userAgentFor(access);
   await ensureChrome();
   const target = await openTarget("about:blank");
   const page = new CdpPage();
@@ -219,17 +299,16 @@ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDeci
         url,
       });
     }
-    await page.send("Page.navigate", { url });
-    const deadline = Date.now() + 12_000;
-    while (Date.now() < deadline) {
-      const ready = (await page.send("Runtime.evaluate", {
-        expression: "document.readyState",
-        returnByValue: true,
-      })) as { result?: { value?: string } };
-      if (ready.result?.value === "complete" || ready.result?.value === "interactive") break;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    return await use(page);
+  } finally {
+    page.close();
+    await fetch(`${debuggerBase()}/json/close/${target.id}`).catch(() => undefined);
+  }
+}
+
+async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDecision): Promise<PageFacts> {
+  return withPage(url, access, async (page) => {
+    await openPage(page, url);
     const evaluated = (await page.send("Runtime.evaluate", {
       expression: FACTS_EXPRESSION,
       returnByValue: true,
@@ -252,14 +331,16 @@ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDeci
       linkCount: Number(value.linkCount || 0),
       sameOriginLinks: Number(value.sameOriginLinks || 0),
       buttonTexts: Array.isArray(value.buttonTexts) ? value.buttonTexts.map(String) : [],
+      fields: Array.isArray(value.fields) ? value.fields : [],
+      submitTexts: Array.isArray(value.submitTexts) ? value.submitTexts.map(String) : [],
+      revealed: [],
       inspectedVia: "chrome",
       note: "",
     };
-    return applyBlock(facts, {}, access, ua);
-  } finally {
-    page.close();
-    await fetch(`${debuggerBase()}/json/close/${target.id}`).catch(() => undefined);
-  }
+    applyBlock(facts, {}, access, ua);
+    if (!facts.blocked) facts.revealed = await revealHidden(page, facts);
+    return facts;
+  });
 }
 
 const emptyAccess: AccessSettings = { headers: [], cookies: [], headless: true, userAgentMode: "chrome", userAgent: "" };
@@ -279,5 +360,17 @@ export async function inspectUrl(url: string, access: AccessSettings = emptyAcce
       const fetchReason = fetchError instanceof Error ? fetchError.message : "fetch failed";
       return emptyFacts(url, `Could not inspect the page. Chrome: ${reason}. Fetch: ${fetchReason}.`);
     }
+  }
+}
+
+/**
+ * Where a URL redirects to, or "" when it cannot be read. A run needs this,
+ * because a URL that redirects is otherwise outside its own allowed page.
+ */
+export async function resolveFinalUrl(url: string, access: AccessSettings = emptyAccess): Promise<string> {
+  try {
+    return (await inspectWithFetch(url, "", access, userAgentFor(access))).finalUrl;
+  } catch {
+    return "";
   }
 }

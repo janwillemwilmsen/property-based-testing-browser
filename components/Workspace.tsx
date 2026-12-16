@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Header from "@/components/Header";
 import type { Project, ProjectDetail, Script, UserAgentMode } from "@/lib/types";
-import { propertyNames } from "@/lib/validate";
+import { checkNames } from "@/lib/results";
 
 function shortTime(iso: string): string {
   return iso.replace("T", " ").slice(0, 16);
@@ -18,6 +18,9 @@ export default function Workspace({ projectId }: { projectId: string }) {
   const [url, setUrl] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [waited, setWaited] = useState(0);
+  const [doing, setDoing] = useState("");
+  const [thorough, setThorough] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [code, setCode] = useState("");
@@ -68,6 +71,40 @@ export default function Workspace({ projectId }: { projectId: string }) {
     // The project id is the only input; load closes over it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
+
+  useEffect(() => {
+    // Also after a reload of this page: the agent goes on without it.
+    let seen = false;
+    let stopped = false;
+    async function check() {
+      const response = await fetch(`/api/projects/${projectId}/chat`, { cache: "no-store" }).catch(() => null);
+      if (!response?.ok || stopped) return;
+      const job = (await response.json()) as { busy: boolean; text: string; seconds: number };
+      if (stopped) return;
+      if (job.busy) {
+        seen = true;
+        setBusy(true);
+        setDoing(job.text);
+        setWaited(job.seconds);
+      } else if (seen) {
+        seen = false;
+        setBusy(false);
+        void load();
+      }
+    }
+    void check();
+    const timer = setInterval(() => void check(), 1500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  async function stop() {
+    setDoing("Stopping.");
+    await fetch(`/api/projects/${projectId}/chat`, { method: "DELETE" });
+  }
 
   useEffect(() => {
     const node = scroller.current;
@@ -129,17 +166,35 @@ export default function Workspace({ projectId }: { projectId: string }) {
     await load();
   }
 
+  async function setScope(patch: { pageOnly?: boolean; allowSubmit?: boolean }) {
+    if (!targetId) return;
+    setError("");
+    const response = await fetch(`/api/projects/${projectId}/targets/${targetId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      setError(body.error ?? "Could not change the scope");
+      return;
+    }
+    await load();
+  }
+
   async function send(event?: React.FormEvent) {
     event?.preventDefault();
     if (!message.trim() || busy) return;
     setBusy(true);
+    setDoing("Inspecting the page.");
+    setWaited(0);
     setError("");
     const text = message;
     setMessage("");
     const response = await fetch(`/api/projects/${projectId}/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ message: text }),
+      body: JSON.stringify({ message: text, targetId, thorough }),
     });
     const body = await response.json();
     setBusy(false);
@@ -234,6 +289,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
     );
   }
 
+  const target = data.targets.find((item) => item.id === targetId);
   const dirty = selected ? title !== selected.title || code !== selected.code : false;
 
   return (
@@ -264,6 +320,23 @@ export default function Workspace({ projectId }: { projectId: string }) {
             ))}
             {data.targets.length === 0 ? <p className="meta">Add a page to test.</p> : null}
           </div>
+          {target ? (
+            <div className="stack">
+              <label className="check">
+                <input type="checkbox" checked={target.pageOnly} onChange={(event) => void setScope({ pageOnly: event.target.checked })} />
+                This page only
+              </label>
+              <label className="check">
+                <input type="checkbox" checked={target.allowSubmit} onChange={(event) => void setScope({ allowSubmit: event.target.checked })} />
+                Allow form submits
+              </label>
+              <p className="hint">
+                {target.allowSubmit
+                  ? "A run can send real requests. Use this only on a site that you may test."
+                  : "Links, submit buttons and Enter are skipped as set here. A button that navigates or sends data with its own script cannot be recognised."}
+              </p>
+            </div>
+          ) : null}
           <form className="stack" onSubmit={addUrl}>
             <label>
               Add URL
@@ -367,7 +440,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
                       <h3>{script.title}</h3>
                       <p className="meta">{script.intent}</p>
                       <div className="chips">
-                        {propertyNames(script.code).map((name) => (
+                        {checkNames(script.code).map((name) => (
                           <span className="chip" key={name}>{name}</span>
                         ))}
                       </div>
@@ -377,7 +450,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
                 </div>
               );
             })}
-            {busy ? <p className="meta">Inspecting the page and drafting properties…</p> : null}
+            {busy ? <p className="meta">{`${doing || "Working."} (${Math.floor(waited / 60)}:${String(waited % 60).padStart(2, "0")})`}</p> : null}
           </div>
           <form className="composer" onSubmit={(event) => void send(event)}>
             {error ? <p className="alert">{error}</p> : null}
@@ -396,8 +469,18 @@ export default function Workspace({ projectId }: { projectId: string }) {
               <button className="btn primary" type="submit" disabled={busy}>
                 {busy ? "Working…" : "Send"}
               </button>
+              {busy ? <button className="btn danger" type="button" onClick={() => void stop()}>Stop</button> : null}
               <span className="hint">Ctrl+Enter to send</span>
             </div>
+            <label className="check">
+              <input type="checkbox" checked={thorough} disabled={busy} onChange={(event) => setThorough(event.target.checked)} />
+              Explore the page first and try the script
+            </label>
+            <p className="hint">
+              {thorough
+                ? "The model tries up to 30 steps on the page, writes the script, and corrects it once after a trial run. This takes several minutes, uses more tokens, and fills in made-up values on the site."
+                : "The model writes the script from one look at the page."}
+            </p>
           </form>
         </section>
 

@@ -1,6 +1,7 @@
 import { redactStoredAccess } from "@/lib/access";
 import { createRun, getProject, getRun, getScript, getTarget } from "@/lib/db";
 import { startRun } from "@/lib/runner";
+import { startTest } from "@/lib/start";
 import { isId, parseTimeLimit } from "@/lib/validate";
 
 export const dynamic = "force-dynamic";
@@ -57,33 +58,15 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
     const project = getProject(id);
     const target = getTarget(body.targetId);
     const script = getScript(body.scriptId);
-    if (!target || target.projectId !== id || !script || script.projectId !== id) {
+    if (!project || !target || target.projectId !== id || !script || script.projectId !== id) {
       return Response.json({ error: "The URL or script is not in this project" }, { status: 400 });
     }
     const timeLimit = parseTimeLimit(body.timeLimit ?? "20s");
-    const run = createRun({
-      projectId: id,
-      targetId: target.id,
-      scriptId: script.id,
-      mode: "test",
-      timeLimit,
-      originUrl: target.originUrl,
-      allowUrl: target.allowUrl,
-      specSnapshot: script.code,
-      parentRunId: null,
-      headers: project?.headers ?? [],
-      cookies: project?.cookies ?? [],
-      headless: body.headless === undefined ? project?.headless !== false : body.headless,
-      userAgentMode: project?.userAgentMode ?? "chrome",
-      userAgent: project?.userAgent ?? "",
-    });
+    let run;
     try {
-      startRun(run, null);
+      run = await startTest({ project, target, scriptId: script.id, code: script.code, timeLimit, headless: body.headless });
     } catch (error) {
-      const { updateRun } = await import("@/lib/db");
-      const message = error instanceof Error ? error.message : "Could not start the run";
-      updateRun(run.id, { status: "failed", summary: message, finished_at: new Date().toISOString() });
-      return Response.json({ error: message }, { status: 409 });
+      return Response.json({ error: error instanceof Error ? error.message : "Could not start the run" }, { status: 409 });
     }
     return Response.json({ run: redactStoredAccess(run) }, { status: 201 });
   } catch (error) {

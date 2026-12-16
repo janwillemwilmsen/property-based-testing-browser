@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Header from "@/components/Header";
-import type { Run, TraceState, Violation } from "@/lib/types";
+import type { CheckResult, Run, SkippedControl, TraceState, Violation } from "@/lib/types";
 
 type Payload = { run: Run; violations: Violation[] };
 
@@ -19,6 +19,50 @@ function sample(states: TraceState[]): TraceState[] {
   });
   for (const state of flagged) picked.set(state.index, state);
   return [...picked.values()].sort((a, b) => a.index - b.index).slice(0, 16);
+}
+
+const ORDER: CheckResult["status"][] = ["failed", "untested", "unmeasured", "passed"];
+
+function verdict(check: CheckResult): string {
+  const steps = (count: number) => (count === 1 ? "1 step" : `${count} steps`);
+  if (check.status === "failed") {
+    return `Failed, first at state ${check.firstState}${check.failures > 1 ? ` (reported ${check.failures} times)` : ""}`;
+  }
+  if (check.status === "untested") return "Never tested: its situation did not come up in this run";
+  if (check.status === "unmeasured") return "Did not fail. The script does not say when this check applies, so it may never have been tested";
+  return `Passed, tested in ${steps(check.tested ?? 0)}${check.situations ? ` with ${check.situations} different ${check.situations === 1 ? "value" : "values"}` : ""}`;
+}
+
+function Checks({ checks }: { checks: CheckResult[] }) {
+  const sorted = [...checks].sort((a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status));
+  return (
+    <table className="checks">
+      <thead><tr><th>Check</th><th>Result</th></tr></thead>
+      <tbody>
+        {sorted.map((check) => (
+          <tr key={check.name} className={check.status}>
+            <td><code>{check.name}</code></td>
+            <td>{verdict(check)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function Skipped({ items }: { items: SkippedControl[] }) {
+  const reasons = [...new Set(items.map((item) => item.why))];
+  return (
+    <div>
+      <h3>Not clicked because of the settings</h3>
+      {reasons.map((why) => (
+        <p key={why}>
+          <strong>{why}:</strong>{" "}
+          {items.filter((item) => item.why === why).map((item) => item.text).join(", ")}
+        </p>
+      ))}
+    </div>
+  );
 }
 
 export default function RunView({ projectId, runId }: { projectId: string; runId: string }) {
@@ -204,12 +248,12 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
               <h2>Results</h2>
               <p>
                 {run.summary || "No summary."}
-                {payload?.violations.length
-                  ? " The first state for each violated property is below."
-                  : " No property violations were read from the trace."}
               </p>
+              {run.results?.checks.length ? <Checks checks={run.results.checks} /> : null}
+              {run.results?.skipped.length ? <Skipped items={run.results.skipped} /> : null}
+              {payload?.violations.length ? <h3>First state of each failed check</h3> : null}
               <div className="stack">
-                {payload?.violations.slice(0, 12).map((violation) => (
+                {payload?.violations.map((violation) => (
                   <article className="violation" key={violation.id}>
                     {violation.screenshot ? (
                       <img

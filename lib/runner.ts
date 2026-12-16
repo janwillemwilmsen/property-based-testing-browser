@@ -8,10 +8,11 @@ import { ensureDisplay } from "./display";
 import { readChromeVersion, resolveUserAgent } from "./ua";
 import { CdpPage, listTargets, pickPage } from "./cdp";
 import { getRun, updateRun, replaceViolations } from "./db";
+import { companionLogFilter, isCompanion, summarizeChecks, summaryText } from "./results";
 import { readTrace } from "./trace";
 import { hostOf } from "./urls";
 import { timeLimitMs } from "./validate";
-import type { Run } from "./types";
+import type { Run, RunResults } from "./types";
 
 type Active = {
   proc: ChildProcess | null;
@@ -155,14 +156,9 @@ async function captureLoop(
   page.close();
 }
 
-function summaryFor(exitCode: number, violationCount: number): string {
-  if (exitCode === 0 && violationCount === 0) return "Finished without violations";
-  if (exitCode === 2 && violationCount === 0) {
-    return "Bombadil reported violations (exit 2). See the log if the trace readout is empty.";
-  }
-  if (exitCode === 2 || violationCount > 0) {
-    return violationCount === 1 ? "1 violation" : `${violationCount} violations`;
-  }
+function summaryFor(exitCode: number, results: RunResults | null): string {
+  if (results && (exitCode === 0 || exitCode === 2)) return summaryText(results);
+  if (exitCode === 2) return "Bombadil reported violations (exit 2), but the trace could not be read. See the log.";
   if (exitCode === 0) return "Finished";
   return `Bombadil exited with code ${exitCode}`;
 }
@@ -276,7 +272,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
   });
   active.proc = proc;
   const capture = captureLoop(runId, hostOf(run.originUrl), proc, abort.signal);
-  proc.stdout?.on("data", (chunk: Buffer) => appendLog(runId, active, chunk.toString()));
+  const filter = companionLogFilter();
+  proc.stdout?.setEncoding("utf8");
+  proc.stdout?.on("data", (chunk: string) => appendLog(runId, active, filter.push(stripAnsi(chunk))));
   proc.stderr?.on("data", (chunk: Buffer) => appendLog(runId, active, chunk.toString()));
 
   const grace = reproduceFrom ? 180_000 : timeLimitMs(run.timeLimit) + 45_000;
@@ -296,6 +294,7 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     exitCode = 1;
   } finally {
     clearTimeout(killer);
+    appendLog(runId, active, filter.end());
     abort.abort();
     await Promise.race([
       capture,
@@ -303,15 +302,19 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     ]);
   }
 
-  let violationCount = 0;
+  let results: RunResults | null = null;
   if (fs.existsSync(output)) {
     const parsed = readTrace(output, shotsDir(runId));
     if (parsed.error) appendLog(runId, active, `\nTrace readout: ${parsed.error}\n`);
-    violationCount = parsed.states.reduce((sum, state) => sum + state.violations.length, 0);
+    if (parsed.states.length) results = { checks: summarizeChecks(run.specSnapshot, parsed.states), skipped: parsed.skipped };
+    for (const state of parsed.states) state.violations = state.violations.filter((item) => !isCompanion(item.property));
+    // Companions make Bombadil exit with 2 even when every check passed.
+    if (exitCode === 2 && results && !results.checks.some((check) => check.status === "failed")) exitCode = 0;
     updateRun(runId, {
       trace_path: output,
       state_count: parsed.states.length,
       states_json: JSON.stringify(parsed.states.slice(0, 300)),
+      results_json: results ? JSON.stringify(results) : "",
     });
     const seenProperties = new Set<string>();
     const violationRows = [];
@@ -326,9 +329,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
           url: state.url,
           screenshot: state.screenshot,
         });
-        if (violationRows.length >= 12) break;
+        if (violationRows.length >= 40) break;
       }
-      if (violationRows.length >= 12) break;
+      if (violationRows.length >= 40) break;
     }
     replaceViolations(runId, violationRows);
   } else {
@@ -341,7 +344,7 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     sent: { userAgent: ua.effective, headers: access.headers, cookies: access.cookies },
   });
   const status = active.cancelled ? "cancelled" : exitCode === 1 ? "failed" : "done";
-  const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, violationCount);
+  const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, results);
   updateRun(runId, {
     status,
     exit_code: exitCode,

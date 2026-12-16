@@ -201,7 +201,7 @@ export function browserTestArgs(input: {
   const args = ["browser", "test", "--no-sandbox", "--width", "1024", "--height", "768"];
   if (input.access.headless) args.push("--headless");
   else args.push("--chrome-variant", "full");
-  args.push("--allow-url", input.allowUrl);
+  for (const pattern of input.allowUrl.split(/\s+/).filter(Boolean)) args.push("--allow-url", pattern);
   for (const header of input.access.headers) args.push("--header", `${header.name}=${header.value}`);
   for (const cookie of input.access.cookies) args.push("--cookie", cookie);
   args.push("--output-path", input.outputPath, "--output-path-overwrite");

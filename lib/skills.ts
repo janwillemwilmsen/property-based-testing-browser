@@ -27,7 +27,7 @@ export type SkillSummary = SkillMeta & {
 
 const FALLBACKS: Record<string, string> = {
   hegel: "Ground each property in evidence from the page. Pin an observed value only when the page has no same-host link to another path. Include one accept check and one reject check. One property per export.",
-  "writing-bombadil-specifications": "Export Bombadil formulas only. Re-export the browser defaults. Use extract, always, and eventually().within so the first blank frame is not a failure. Do not export helper cells.",
+  "writing-bombadil-specifications": "Export Bombadil formulas only. Do not re-export the browser defaults: the app adds the actions and crash checks. Use extract, always, and eventually().within so the first blank frame is not a failure. Do not export helper cells.",
   "investigating-bombadil-failures": "Read the action, URL, and property message on the failing state. A missing trace is a run error, not a product bug.",
   "fuzzing-with-bombadil": "A short browser test is one sample. A fuzz campaign needs a longer time limit with the same spec and allow-url.",
   "hegel-review": "Check that a property can fail, that it is not a single example, and that the oracle pins a value rather than only a shape.",

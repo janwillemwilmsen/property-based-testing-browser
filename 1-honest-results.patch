@@ -1,0 +1,677 @@
+From 9f1919300e1d8757f92cf13859916a72aae6f1df Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 08:05:08 +0100
+Subject: [PATCH] Show for every check whether a run really tested it
+
+- A check can have an x_tested companion. The result lists each check once:
+  failed, passed with the number of steps, or never tested.
+- The result names the buttons and links that the settings kept out.
+- The model is asked to write companions.
+---
+ README.md                |   1 +
+ app/globals.css          |   5 ++
+ components/RunView.tsx   |  54 +++++++++++++--
+ components/Workspace.tsx |   4 +-
+ lib/db.ts                |  10 +++
+ lib/prompt.ts            |   4 ++
+ lib/results.ts           | 137 +++++++++++++++++++++++++++++++++++++++
+ lib/runner.ts            |  33 +++++-----
+ lib/scope.ts             |  22 ++++++-
+ lib/specgen.ts           |  10 ++-
+ lib/trace.ts             |  15 +++--
+ lib/types.ts             |  19 ++++++
+ tests/results.test.ts    |  59 +++++++++++++++++
+ 13 files changed, 345 insertions(+), 28 deletions(-)
+ create mode 100644 lib/results.ts
+ create mode 100644 tests/results.test.ts
+
+diff --git a/README.md b/README.md
+index aba7d56..0a2293b 100644
+--- a/README.md
++++ b/README.md
+@@ -67,6 +67,7 @@ With nothing configured, the chat still inspects the page and saves a spec from
+ - Each saved URL has two settings. **This page only** (on by default) skips every link and limits Bombadil to that exact page with `--allow-url`. **Allow form submits** (off by default) decides whether a run clicks submit buttons and presses Enter. `lib/scope.ts` applies them when a run starts, to every script, so they hold whatever the model wrote. It removes `export *` from Bombadil’s defaults and adds a filtered version of the default actions. URLs and scripts that were saved earlier get the same treatment. A script that defines its own `Click` actions keeps those, and the app then adds no actions. A button that navigates or sends data from its own script cannot be recognised as a link or a submit. Bombadil returns to the page after such a navigation.
+ - Page inspection lists every field (label, type, selector, required, maximum length, options) but not what is filled in, so the model can write properties about the form. It also clicks up to five buttons, one at a time, to find fields in dialogs and later steps. It skips links, submit buttons and buttons that sound like they buy, send, delete or sign out, and the reply names the buttons that showed something.
+ - When you ask for one part of a page, the script starts with a `// focus: [...]` line with labels, button texts or selectors. The run then only clicks and types in the form around them and in dialogs that block the page. Menus, search and chat are left alone. Edit or remove the line to change that. The property `focusIsOnThePage` fails when nothing on the page matches it.
++- The result of a run lists every check once: failed, passed with the number of steps in which it was tested, or never tested. For that, a check `x` can have a companion `export const x_tested = always(() => !situation())`. Bombadil reports it in every state where the situation of `x` is there; the app counts those reports and hides them. Without a companion, a check that did not fail is shown as “did not fail, may never have been tested”. The result also lists the buttons and links that the run skipped because of the settings on the URL.
+ - Model answers are streamed. A request stops after three minutes of silence, not after a fixed minute. An overloaded or rate-limited model is tried three times, and the reply says which of these it was.
+ - A run starts `bombadil browser test --no-sandbox` against the saved URL and the saved spec. Headless is the default (`--headless`). Uncheck Headless to omit that flag and pass `--chrome-variant full`. The log streams into the page. While the run is going, the app polls Chrome’s DevTools port and shows JPEG frames. Live view works in both modes.
+ - Extra HTTP headers (`Name=value`) and cookies (`name=value` or a full `Set-Cookie` line) are stored per project and passed as `--header` and `--cookie`, including on reproduce. Page inspection sends the same values, both through Chrome DevTools and through the fetch fallback. Secret-looking header values and every cookie are masked in the UI and in the logged command.
+diff --git a/app/globals.css b/app/globals.css
+index b8bb709..511c182 100644
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -468,6 +468,11 @@ textarea { resize: vertical; }
+ 
+ .violation img { width: 180px; height: 112px; object-fit: cover; }
+ 
++.checks { width: 100%; border-collapse: collapse; margin: 12px 0; }
++.checks th, .checks td { padding: 6px 12px 6px 0; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(0, 0, 0, 0.1); }
++.checks code { overflow-wrap: anywhere; }
++.checks .failed td:last-child { color: #a3331f; font-weight: 600; }
++.checks .untested td:last-child { color: #8a5a00; font-weight: 600; }
+ .violation h3 { margin: 0 0 4px; font-size: 16px; }
+ 
+ .kicker { margin: 0; color: var(--muted); font-size: 13px; letter-spacing: 0.04em; text-transform: uppercase; }
+diff --git a/components/RunView.tsx b/components/RunView.tsx
+index bd1f328..ef7d398 100644
+--- a/components/RunView.tsx
++++ b/components/RunView.tsx
+@@ -4,7 +4,7 @@ import Link from "next/link";
+ import { useRouter } from "next/navigation";
+ import { useEffect, useRef, useState } from "react";
+ import Header from "@/components/Header";
+-import type { Run, TraceState, Violation } from "@/lib/types";
++import type { CheckResult, Run, SkippedControl, TraceState, Violation } from "@/lib/types";
+ 
+ type Payload = { run: Run; violations: Violation[] };
+ 
+@@ -21,6 +21,50 @@ function sample(states: TraceState[]): TraceState[] {
+   return [...picked.values()].sort((a, b) => a.index - b.index).slice(0, 16);
+ }
+ 
++const ORDER: CheckResult["status"][] = ["failed", "untested", "unmeasured", "passed"];
++
++function verdict(check: CheckResult): string {
++  const steps = (count: number) => (count === 1 ? "1 step" : `${count} steps`);
++  if (check.status === "failed") {
++    return `Failed, first at state ${check.firstState}${check.failures > 1 ? ` (reported ${check.failures} times)` : ""}`;
++  }
++  if (check.status === "untested") return "Never tested: its situation did not come up in this run";
++  if (check.status === "unmeasured") return "Did not fail. The script does not say when this check applies, so it may never have been tested";
++  return `Passed, tested in ${steps(check.tested ?? 0)}${check.situations ? ` with ${check.situations} different ${check.situations === 1 ? "value" : "values"}` : ""}`;
++}
++
++function Checks({ checks }: { checks: CheckResult[] }) {
++  const sorted = [...checks].sort((a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status));
++  return (
++    <table className="checks">
++      <thead><tr><th>Check</th><th>Result</th></tr></thead>
++      <tbody>
++        {sorted.map((check) => (
++          <tr key={check.name} className={check.status}>
++            <td><code>{check.name}</code></td>
++            <td>{verdict(check)}</td>
++          </tr>
++        ))}
++      </tbody>
++    </table>
++  );
++}
++
++function Skipped({ items }: { items: SkippedControl[] }) {
++  const reasons = [...new Set(items.map((item) => item.why))];
++  return (
++    <div>
++      <h3>Not clicked because of the settings</h3>
++      {reasons.map((why) => (
++        <p key={why}>
++          <strong>{why}:</strong>{" "}
++          {items.filter((item) => item.why === why).map((item) => item.text).join(", ")}
++        </p>
++      ))}
++    </div>
++  );
++}
++
+ export default function RunView({ projectId, runId }: { projectId: string; runId: string }) {
+   const router = useRouter();
+   const [payload, setPayload] = useState<Payload | null>(null);
+@@ -204,12 +248,12 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
+               <h2>Results</h2>
+               <p>
+                 {run.summary || "No summary."}
+-                {payload?.violations.length
+-                  ? " The first state for each violated property is below."
+-                  : " No property violations were read from the trace."}
+               </p>
++              {run.results?.checks.length ? <Checks checks={run.results.checks} /> : null}
++              {run.results?.skipped.length ? <Skipped items={run.results.skipped} /> : null}
++              {payload?.violations.length ? <h3>First state of each failed check</h3> : null}
+               <div className="stack">
+-                {payload?.violations.slice(0, 12).map((violation) => (
++                {payload?.violations.map((violation) => (
+                   <article className="violation" key={violation.id}>
+                     {violation.screenshot ? (
+                       <img
+diff --git a/components/Workspace.tsx b/components/Workspace.tsx
+index fe5cc8d..424056d 100644
+--- a/components/Workspace.tsx
++++ b/components/Workspace.tsx
+@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
+ import { useEffect, useRef, useState } from "react";
+ import Header from "@/components/Header";
+ import type { Project, ProjectDetail, Script, UserAgentMode } from "@/lib/types";
+-import { propertyNames } from "@/lib/validate";
++import { checkNames } from "@/lib/results";
+ 
+ function shortTime(iso: string): string {
+   return iso.replace("T", " ").slice(0, 16);
+@@ -412,7 +412,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
+                       <h3>{script.title}</h3>
+                       <p className="meta">{script.intent}</p>
+                       <div className="chips">
+-                        {propertyNames(script.code).map((name) => (
++                        {checkNames(script.code).map((name) => (
+                           <span className="chip" key={name}>{name}</span>
+                         ))}
+                       </div>
+diff --git a/lib/db.ts b/lib/db.ts
+index de63a5a..fa45b14 100644
+--- a/lib/db.ts
++++ b/lib/db.ts
+@@ -5,6 +5,7 @@ import { headlessFromStored, type UserAgentMode } from "./access";
+ import { allowPatterns, type Scope } from "./scope";
+ import { emptySettings, type LlmSettings } from "./llm";
+ import type {
++  RunResults,
+   ChatMessage,
+   Project,
+   Run,
+@@ -128,6 +129,7 @@ function database(): Database.Database {
+     ensureColumn(db, "targets", "page_only", "INTEGER NOT NULL DEFAULT 1");
+     ensureColumn(db, "targets", "allow_submit", "INTEGER NOT NULL DEFAULT 0");
+     ensureColumn(db, "targets", "final_url", "TEXT NOT NULL DEFAULT ''");
++    ensureColumn(db, "runs", "results_json", "TEXT NOT NULL DEFAULT ''");
+     ensureColumn(db, "runs", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
+     ensureColumn(db, "runs", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
+     ensureColumn(db, "runs", "headless", "INTEGER NOT NULL DEFAULT 1");
+@@ -223,6 +225,12 @@ function mapRun(row: Record<string, unknown>): Run {
+   } catch {
+     states = [];
+   }
++  let results: RunResults | null = null;
++  try {
++    if (row.results_json) results = JSON.parse(String(row.results_json)) as RunResults;
++  } catch {
++    results = null;
++  }
+   return {
+     id: String(row.id),
+     projectId: String(row.project_id),
+@@ -250,6 +258,7 @@ function mapRun(row: Record<string, unknown>): Run {
+     finishedAt: row.finished_at ? String(row.finished_at) : null,
+     createdAt: String(row.created_at),
+     states,
++    results,
+   };
+ }
+ 
+@@ -598,6 +607,7 @@ const RUN_PATCH = new Set([
+   "summary",
+   "state_count",
+   "states_json",
++  "results_json",
+   "live_url",
+   "finished_at",
+ ]);
+diff --git a/lib/prompt.ts b/lib/prompt.ts
+index bc898bf..0775340 100644
+--- a/lib/prompt.ts
++++ b/lib/prompt.ts
+@@ -43,6 +43,10 @@ SYNTAX you may use, and nothing else
+     return first === null || next(() => problem() !== first || next(() => problem() !== first));
+   });
+   export const emailNeedsAt = neverPersists(() => email.current.accepted && !email.current.value.includes("@") ? email.current.value : null);
++- A check that never met its situation looks the same as one that passed. So export a companion for every check, named after it with _tested. It reports each state in which the check had something to judge, and the app shows how often that was:
++  const when = (applies: () => boolean) => always(() => !applies());
++  export const emailNeedsAt_tested = when(() => email.current.value !== "" && !email.current.value.includes("@"));
++  Make the condition the exact situation of the check (the dialog is open, the field holds a wrong value), not just that the page is there. For a check about what follows an action, use the state before it.
+ - Typing that fits a field. The app clicks fields, and your generator types when one has the focus. Give valid and invalid values:
+   const focused = extract((state) => state.document.activeElement?.getAttribute("name") ?? "");
+   export const typePostcode = actions(() => focused.current === "postcode"
+diff --git a/lib/results.ts b/lib/results.ts
+new file mode 100644
+index 0000000..059f9f9
+--- /dev/null
++++ b/lib/results.ts
+@@ -0,0 +1,137 @@
++import type { CheckResult, RunResults, SkippedControl, TraceState } from "./types";
++
++/**
++ * What a run says about every check. Bombadil only reports a check that fails,
++ * so one that never met its situation looks the same as one that passed.
++ *
++ * A check `x` can therefore have a companion `x_tested`: a property that
++ * "fails" in every state where the situation of `x` is there. It is not a
++ * problem on the page. The app counts it here and hides it everywhere else.
++ *
++ * Keep this file free of runtime imports, so that the tests can load it.
++ */
++const COMPANION = /_tested$/;
++
++export function isCompanion(name: string): boolean {
++  return COMPANION.test(name);
++}
++
++/** Names of the checks in a spec, without companions and action generators. */
++export function checkNames(code: string): string[] {
++  const source = code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
++  const names: string[] = [];
++  for (const match of source.matchAll(/^export const (\w+)\s*(?::[^=\n]+)?=\s*(\w+)?/gm)) {
++    if (/^(actions|weighted|appActions|appWeighted|\w*Actions|\w*Clicks)$/.test(match[2] ?? "")) continue;
++    if (!isCompanion(match[1])) names.push(match[1]);
++  }
++  for (const match of source.matchAll(/^export\s*\{([^}]*)\}\s*from\s*["'][^"']*defaults[^"']*["']/gm)) {
++    names.push(...match[1].split(",").map((name) => name.trim()).filter((name) => /^no[A-Z]/.test(name)));
++  }
++  return [...new Set(names)];
++}
++
++/** These look at every state by themselves, so they need no companion. */
++const ALWAYS_TESTED = /^(no(UncaughtExceptions|UnhandledPromiseRejections|HttpErrorCodes|ConsoleErrors)|focusIsOnThePage)$/;
++
++export function summarizeChecks(spec: string, states: TraceState[]): CheckResult[] {
++  const failures = new Map<string, number[]>();
++  const tested = new Map<string, { steps: number; values: Set<string> }>();
++  for (const state of states) {
++    for (const violation of state.violations) {
++      if (isCompanion(violation.property)) {
++        const name = violation.property.replace(COMPANION, "");
++        const entry = tested.get(name) ?? { steps: 0, values: new Set<string>() };
++        entry.steps += 1;
++        entry.values.add(violation.message);
++        tested.set(name, entry);
++      } else {
++        failures.set(violation.property, [...(failures.get(violation.property) ?? []), state.index]);
++      }
++    }
++  }
++  const measured = new Set(
++    [...spec.matchAll(/^export const (\w+)_tested\b/gm)].map((match) => match[1]),
++  );
++  const names = [...new Set([...checkNames(spec), ...failures.keys()])];
++  return names.map((name) => {
++    const failed = failures.get(name) ?? [];
++    const every = ALWAYS_TESTED.test(name);
++    const steps = every ? states.length : measured.has(name) ? tested.get(name)?.steps ?? 0 : null;
++    return {
++      name,
++      status: failed.length ? "failed" : steps === null ? "unmeasured" : steps === 0 ? "untested" : "passed",
++      tested: steps,
++      situations: every || steps === null ? null : tested.get(name)?.values.size ?? 0,
++      failures: failed.length,
++      firstState: failed[0] ?? null,
++    };
++  });
++}
++
++/** Buttons and links in view that the run did not use because of its settings. */
++export function skippedControls(stdout: string): SkippedControl[] {
++  const found = new Map<string, SkippedControl>();
++  for (const line of stdout.split("\n")) {
++    if (!line.includes('"appSkipped"')) continue;
++    let record: unknown;
++    try {
++      record = JSON.parse(line);
++    } catch {
++      continue;
++    }
++    for (const value of snapshotValues(record, "appSkipped")) {
++      if (!Array.isArray(value)) continue;
++      for (const item of value as SkippedControl[]) {
++        if (item && typeof item.text === "string" && typeof item.why === "string") found.set(`${item.why}|${item.text}`, { text: item.text, why: item.why });
++      }
++    }
++  }
++  return [...found.values()].slice(0, 60);
++}
++
++function snapshotValues(value: unknown, name: string): unknown[] {
++  if (!value || typeof value !== "object") return [];
++  if (Array.isArray(value)) return value.flatMap((item) => snapshotValues(item, name));
++  const record = value as Record<string, unknown>;
++  if (record.name === name && "value" in record) return [record.value];
++  return Object.entries(record).flatMap(([key, child]) => (key === "value" ? [] : snapshotValues(child, name)));
++}
++
++export function summaryText(results: RunResults): string {
++  const count = (status: CheckResult["status"]) => results.checks.filter((check) => check.status === status).length;
++  const [failed, passed, untested, unmeasured] = [count("failed"), count("passed"), count("untested"), count("unmeasured")];
++  const parts = [failed === 1 ? "1 check failed" : failed ? `${failed} checks failed` : "No check failed"];
++  if (untested) parts.push(`${untested} never tested`);
++  if (passed) parts.push(`${passed} passed`);
++  if (unmeasured) parts.push(`${unmeasured} passed or never tested`);
++  return parts.join(", ");
++}
++
++/** Leaves the reports of companions out of Bombadil's log. */
++export function companionLogFilter(): { push: (chunk: string) => string; end: () => string } {
++  let rest = "";
++  let hiding = false;
++  let hidden = false;
++  const line = (text: string): string => {
++    const report = /^(\w+) was violated:\s*$/.exec(text);
++    if (report) {
++      hiding = isCompanion(report[1]);
++      hidden ||= hiding;
++    } else if (hiding && /^(\d\d:\d\d\.\d+ |Test finished|\[\d{4}-)/.test(text)) hiding = false;
++    if (hiding) return "";
++    // Bombadil counts companions and every repeat.
++    return `${hidden ? text.replace(/(Test finished[^,]*), finding \d+ violations?!?/, "$1.") : text}\n`;
++  };
++  return {
++    push(chunk) {
++      const lines = (rest + chunk).split("\n");
++      rest = lines.pop() ?? "";
++      return lines.map(line).join("");
++    },
++    end() {
++      const last = rest ? line(rest) : "";
++      rest = "";
++      return last;
++    },
++  };
++}
+diff --git a/lib/runner.ts b/lib/runner.ts
+index 492d1a2..7589400 100644
+--- a/lib/runner.ts
++++ b/lib/runner.ts
+@@ -8,10 +8,11 @@ import { ensureDisplay } from "./display";
+ import { readChromeVersion, resolveUserAgent } from "./ua";
+ import { CdpPage, listTargets, pickPage } from "./cdp";
+ import { getRun, updateRun, replaceViolations } from "./db";
++import { companionLogFilter, isCompanion, summarizeChecks, summaryText } from "./results";
+ import { readTrace } from "./trace";
+ import { hostOf } from "./urls";
+ import { timeLimitMs } from "./validate";
+-import type { Run } from "./types";
++import type { Run, RunResults } from "./types";
+ 
+ type Active = {
+   proc: ChildProcess | null;
+@@ -155,14 +156,9 @@ async function captureLoop(
+   page.close();
+ }
+ 
+-function summaryFor(exitCode: number, violationCount: number): string {
+-  if (exitCode === 0 && violationCount === 0) return "Finished without violations";
+-  if (exitCode === 2 && violationCount === 0) {
+-    return "Bombadil reported violations (exit 2). See the log if the trace readout is empty.";
+-  }
+-  if (exitCode === 2 || violationCount > 0) {
+-    return violationCount === 1 ? "1 violation" : `${violationCount} violations`;
+-  }
++function summaryFor(exitCode: number, results: RunResults | null): string {
++  if (results && (exitCode === 0 || exitCode === 2)) return summaryText(results);
++  if (exitCode === 2) return "Bombadil reported violations (exit 2), but the trace could not be read. See the log.";
+   if (exitCode === 0) return "Finished";
+   return `Bombadil exited with code ${exitCode}`;
+ }
+@@ -276,7 +272,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
+   });
+   active.proc = proc;
+   const capture = captureLoop(runId, hostOf(run.originUrl), proc, abort.signal);
+-  proc.stdout?.on("data", (chunk: Buffer) => appendLog(runId, active, chunk.toString()));
++  const filter = companionLogFilter();
++  proc.stdout?.setEncoding("utf8");
++  proc.stdout?.on("data", (chunk: string) => appendLog(runId, active, filter.push(stripAnsi(chunk))));
+   proc.stderr?.on("data", (chunk: Buffer) => appendLog(runId, active, chunk.toString()));
+ 
+   const grace = reproduceFrom ? 180_000 : timeLimitMs(run.timeLimit) + 45_000;
+@@ -296,6 +294,7 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
+     exitCode = 1;
+   } finally {
+     clearTimeout(killer);
++    appendLog(runId, active, filter.end());
+     abort.abort();
+     await Promise.race([
+       capture,
+@@ -303,15 +302,19 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
+     ]);
+   }
+ 
+-  let violationCount = 0;
++  let results: RunResults | null = null;
+   if (fs.existsSync(output)) {
+     const parsed = readTrace(output, shotsDir(runId));
+     if (parsed.error) appendLog(runId, active, `\nTrace readout: ${parsed.error}\n`);
+-    violationCount = parsed.states.reduce((sum, state) => sum + state.violations.length, 0);
++    if (parsed.states.length) results = { checks: summarizeChecks(run.specSnapshot, parsed.states), skipped: parsed.skipped };
++    for (const state of parsed.states) state.violations = state.violations.filter((item) => !isCompanion(item.property));
++    // Companions make Bombadil exit with 2 even when every check passed.
++    if (exitCode === 2 && results && !results.checks.some((check) => check.status === "failed")) exitCode = 0;
+     updateRun(runId, {
+       trace_path: output,
+       state_count: parsed.states.length,
+       states_json: JSON.stringify(parsed.states.slice(0, 300)),
++      results_json: results ? JSON.stringify(results) : "",
+     });
+     const seenProperties = new Set<string>();
+     const violationRows = [];
+@@ -326,9 +329,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
+           url: state.url,
+           screenshot: state.screenshot,
+         });
+-        if (violationRows.length >= 12) break;
++        if (violationRows.length >= 40) break;
+       }
+-      if (violationRows.length >= 12) break;
++      if (violationRows.length >= 40) break;
+     }
+     replaceViolations(runId, violationRows);
+   } else {
+@@ -341,7 +344,7 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
+     sent: { userAgent: ua.effective, headers: access.headers, cookies: access.cookies },
+   });
+   const status = active.cancelled ? "cancelled" : exitCode === 1 ? "failed" : "done";
+-  const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, violationCount);
++  const summary = active.cancelled ? "Cancelled" : blocked ? blocked : summaryFor(exitCode, results);
+   updateRun(runId, {
+     status,
+     exit_code: exitCode,
+diff --git a/lib/scope.ts b/lib/scope.ts
+index 7e86e0c..4b851f3 100644
+--- a/lib/scope.ts
++++ b/lib/scope.ts
+@@ -151,7 +151,8 @@ function actionsBlock(scope: Scope, allowUrl: string, focus: string[]): string {
+     .split(/\s+/)
+     .filter((pattern) => pattern && !pattern.endsWith("?*"))
+     .map((pattern) => pattern.replace("*://", ""));
+-  return `${focus.length ? 'import { eventually as appEventually } from "@antithesishq/bombadil";\n' : ""}import { isAction as appIsAction } from "@antithesishq/bombadil/actions";
++  return `import { always as appAlways${focus.length ? ", eventually as appEventually" : ""} } from "@antithesishq/bombadil";
++import { isAction as appIsAction } from "@antithesishq/bombadil/actions";
+ import {
+   actions as appActions,
+   extract as appExtract,
+@@ -348,6 +349,25 @@ const appBlocked = appExtract((state) => {
+   return blocked;
+ });
+ 
++/** What the settings kept this run from using. The app shows it with the results. */
++const appSkipped = appExtract((state) => {
++  const roots = appFocusRoots(state.document);
++  const found = new Map<string, { text: string; why: string }>();
++  for (const element of appAll(state.document, "a[href], button, input[type=submit], input[type=image]")) {
++    if (found.size >= 25) break;
++    if (!element.getClientRects().length || !appInFocus(state.document, element, roots)) continue;
++    const why = !APP_ALLOW_SUBMIT && appSubmits(element) ? "submits a form" : APP_PAGE_ONLY && appLeavesPage(state.window, element) ? "goes to another page" : "";
++    if (!why) continue;
++    const host = (element.getRootNode() as ShadowRoot).host as Element | undefined;
++    const text = (element.textContent?.trim() || element.getAttribute("aria-label") || host?.textContent?.trim() || (element as HTMLInputElement).value || "(no text)")
++      .replace(/[\\s\\u200b]+/g, " ").trim().slice(0, 60);
++    found.set(why + text, { text, why });
++  }
++  return Array.from(found.values());
++});
++// An extractor is only recorded when something reads it.
++export const appSkippedIsRecorded_tested = appAlways(() => appSkipped.current.length >= 0);
++
+ const appAllowed = appDefaults.filter((action) => {
+   if (appIsAction(action, "Click") || appIsAction(action, "DoubleClick")) {
+     const { fingerprint, point } = appIsAction(action, "Click") ? action.Click : action.DoubleClick;
+diff --git a/lib/specgen.ts b/lib/specgen.ts
+index 02e1a9b..4416df1 100644
+--- a/lib/specgen.ts
++++ b/lib/specgen.ts
+@@ -183,6 +183,13 @@ export const formStaysOnPage = always(() =>
+ );`);
+     const limited = pinned.filter((field) => field.maxLength !== null);
+     if (limited.length) {
++      extractors.push(
++        `const limitedIsFilled = extract((state) =>
++  ${JSON.stringify(limited.map((field) => field.selector))}.some(
++    (selector) => Boolean((state.document.querySelector(selector) as HTMLInputElement | null)?.value),
++  ),
++);`,
++      );
+       extractors.push(
+         `const tooLong = extract((state) =>
+   ${JSON.stringify(limited.map((field) => [field.selector, field.maxLength]))}.filter(([selector, max]) =>
+@@ -191,7 +198,8 @@ export const formStaysOnPage = always(() =>
+ );`,
+       );
+       properties.push(`// Evidence: these fields have a maxlength attribute.
+-export const maxLengthIsRespected = always(() => tooLong.current.length === 0);`);
++export const maxLengthIsRespected = always(() => tooLong.current.length === 0);
++export const maxLengthIsRespected_tested = always(() => !limitedIsFilled.current);`);
+     }
+   }
+ 
+diff --git a/lib/trace.ts b/lib/trace.ts
+index 0709a97..ab7f26e 100644
+--- a/lib/trace.ts
++++ b/lib/trace.ts
+@@ -1,26 +1,33 @@
+ import { spawnSync } from "node:child_process";
+ import fs from "node:fs";
+ import { bombadilBin } from "./bombadil";
++import { skippedControls } from "./results";
+ import { parseTraceStdout } from "./trace-parse";
++import type { SkippedControl } from "./types";
+ 
+ export { parseTraceStdout } from "./trace-parse";
+ 
+-export function readTrace(tracePath: string, shotsDir: string): { states: ReturnType<typeof parseTraceStdout>; error: string } {
++export function readTrace(tracePath: string, shotsDir: string): {
++  states: ReturnType<typeof parseTraceStdout>;
++  skipped: SkippedControl[];
++  error: string;
++} {
+   fs.mkdirSync(shotsDir, { recursive: true });
+   const result = spawnSync(
+     bombadilBin(),
+     ["trace", tracePath, "--json", "--screenshots", shotsDir],
+-    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
++    { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 },
+   );
+   if (result.error) {
+-    return { states: [], error: result.error.message };
++    return { states: [], skipped: [], error: result.error.message };
+   }
+   const states = parseTraceStdout(result.stdout || "", shotsDir);
+   if (result.status !== 0 && states.length === 0) {
+     return {
+       states,
++      skipped: [],
+       error: (result.stderr || result.stdout || `bombadil trace exited ${result.status}`).trim(),
+     };
+   }
+-  return { states, error: "" };
++  return { states, skipped: skippedControls(result.stdout || ""), error: "" };
+ }
+diff --git a/lib/types.ts b/lib/types.ts
+index 1cabd62..7c06d5d 100644
+--- a/lib/types.ts
++++ b/lib/types.ts
+@@ -65,6 +65,23 @@ export type TraceState = {
+   violations: { property: string; message: string }[];
+ };
+ 
++/** See lib/results.ts. */
++export type CheckResult = {
++  name: string;
++  /** unmeasured: it did not fail, and the script does not say when it applies. */
++  status: "failed" | "passed" | "untested" | "unmeasured";
++  /** States in which the situation of the check was there, or null. */
++  tested: number | null;
++  /** How many different values those states had, or null. */
++  situations: number | null;
++  failures: number;
++  firstState: number | null;
++};
++
++export type SkippedControl = { text: string; why: string };
++
++export type RunResults = { checks: CheckResult[]; skipped: SkippedControl[] };
++
+ export type Run = {
+   id: string;
+   projectId: string;
+@@ -92,6 +109,8 @@ export type Run = {
+   finishedAt: string | null;
+   createdAt: string;
+   states: TraceState[];
++  /** null for runs from before this existed. */
++  results: RunResults | null;
+   hasFrame?: boolean;
+ };
+ 
+diff --git a/tests/results.test.ts b/tests/results.test.ts
+new file mode 100644
+index 0000000..1d7b772
+--- /dev/null
++++ b/tests/results.test.ts
+@@ -0,0 +1,59 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { checkNames, companionLogFilter, skippedControls, summarizeChecks, summaryText } from "../lib/results.ts";
++
++const spec = `
++// export const old = always(() => true);
++export const enter = actions(() => []);
++export const more: Generator = weighted([]);
++export const good = neverPersists(() => null);
++export const good_tested = when(() => true);
++export const quiet = always(() => true);
++export const quiet_tested = when(() => false);
++export const plain = always(() => true);
++export const broken = always(() => true);
++export { noUncaughtExceptions } from "@antithesishq/bombadil/browser/defaults/properties";
++export const appPageActions = appWeighted([]);
++`;
++const state = (index: number, ...violations: [string, string][]) => ({
++  index, url: "", action: "", screenshot: "",
++  violations: violations.map(([property, message]) => ({ property, message })),
++});
++
++test("only checks count as checks", () => {
++  assert.deepEqual(checkNames(spec), ["good", "quiet", "plain", "broken", "noUncaughtExceptions"]);
++});
++
++test("every check is listed once, with how often it was tested", () => {
++  const checks = summarizeChecks(spec, [
++    state(1, ["good_tested", "a"]),
++    state(2, ["good_tested", "a"], ["broken", "x"]),
++    state(3, ["good_tested", "b"], ["broken", "x"]),
++  ]);
++  const by = Object.fromEntries(checks.map((check) => [check.name, check]));
++  assert.deepEqual([by.good.status, by.good.tested, by.good.situations], ["passed", 3, 2]);
++  assert.equal(by.quiet.status, "untested");
++  assert.equal(by.plain.status, "unmeasured");
++  assert.deepEqual([by.broken.status, by.broken.failures, by.broken.firstState], ["failed", 2, 2]);
++  assert.equal(by.noUncaughtExceptions.tested, 3);
++  assert.equal(summaryText({ checks, skipped: [] }), "1 check failed, 1 never tested, 2 passed, 1 passed or never tested");
++});
++
++test("skipped buttons are read from the trace once", () => {
++  const line = JSON.stringify({ index: 1, snapshots: [{ index: 3, name: "appSkipped", value: [{ text: "Send", why: "submits a form" }], time: 1 }] });
++  assert.deepEqual(skippedControls(`${line}\n${line}\nnot json "appSkipped"\n`), [{ text: "Send", why: "submits a form" }]);
++});
++
++test("companions stay out of the log, however the output is cut up", () => {
++  const log = [
++    "00:00.100 Clicking <a>", "", "good_tested was violated:", "", "as of 00:00.000, it should", "be", "",
++    "00:00.200 Typing \"x\"", "", "broken was violated:", "", "details", "", "good_tested was violated:", "", "hidden", "",
++    "Test finished after time limit, finding 3 violations!", "bye",
++  ].join("\n");
++  const filter = companionLogFilter();
++  let out = "";
++  for (let i = 0; i < log.length; i += 7) out += filter.push(log.slice(i, i + 7));
++  out += filter.end();
++  assert.doesNotMatch(out, /_tested|it should|hidden/);
++  assert.match(out, /Typing "x"\n\nbroken was violated:\n\ndetails\n\nTest finished after time limit\.\nbye/);
++});
+-- 
+2.43.0
+

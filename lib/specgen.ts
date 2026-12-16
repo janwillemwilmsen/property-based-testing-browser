@@ -1,10 +1,14 @@
-import type { PageFacts } from "./types";
+import type { Scope } from "./scope";
+import type { FieldFact, PageFacts } from "./types";
 
 export type GeneratedSpec = {
   title: string;
   intent: string;
   code: string;
 };
+
+const ACTIONS_NOTE =
+  "The app adds the actions and the crash checks when a run starts, from the settings on the URL.";
 
 function hostOf(url: string): string {
   try {
@@ -30,10 +34,68 @@ export function evidenceLine(facts: PageFacts): string {
     .join(" ");
 }
 
-export function generateSpec(facts: PageFacts): GeneratedSpec {
+function fieldLine(field: FieldFact): string {
+  return JSON.stringify(Object.fromEntries(Object.entries(field).filter(([, value]) =>
+    value !== "" && value !== null && value !== false && !(Array.isArray(value) && value.length === 0),
+  )));
+}
+
+/** One line per field, for the prompt. Labels and names come from the page. */
+export function fieldLines(facts: PageFacts): string {
+  const lines: string[] = [];
+  if (facts.fields.length) {
+    lines.push(
+      "Fields on the page when it opens, one JSON object per line. form is the index of the form, -1 is outside a form:",
+      ...facts.fields.map(fieldLine),
+    );
+  }
+  if (facts.buttonTexts.length) lines.push(`Buttons: ${JSON.stringify(facts.buttonTexts)}`);
+  if (facts.submitTexts.length) lines.push(`Submit buttons: ${JSON.stringify(facts.submitTexts)}`);
+  for (const item of facts.revealed) {
+    const button = JSON.stringify(item.button);
+    if (item.leavesPage) {
+      lines.push(`Clicking ${button} goes to another page.`);
+      continue;
+    }
+    lines.push(`Clicking ${button} ${item.dialog ? `opens a dialog ${JSON.stringify(item.dialog)}` : "shows more"}. New fields:`);
+    lines.push(...item.fields.map(fieldLine));
+    if (item.buttons.length) lines.push(`New buttons: ${JSON.stringify(item.buttons)}`);
+  }
+  return lines.join("\n");
+}
+
+const plain = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** A reason to refuse a focus that names nothing on the page, or null. */
+export function unknownFocus(facts: PageFacts, focus: string[]): string | null {
+  if (!focus.length || (!facts.fields.length && !facts.buttonTexts.length)) return null;
+  const fields = [...facts.fields, ...facts.revealed.flatMap((item) => item.fields)];
+  const known = new Set(
+    [
+      ...fields.flatMap((field) => [field.label, field.name, field.selector, field.placeholder]),
+      ...facts.buttonTexts,
+      ...facts.submitTexts,
+      ...facts.revealed.flatMap((item) => [item.button, ...item.buttons]),
+    ].filter(Boolean).map(plain),
+  );
+  return focus.some((item) => known.has(plain(item)))
+    ? null
+    : `None of the focus items is in the evidence (${focus.slice(0, 4).join(", ")}). Copy labels, button texts or selectors exactly`;
+}
+
+/** The focus for a spec without a model: the forms, if the message asks for one. */
+export function focusFor(facts: PageFacts, message: string): string[] {
+  if (!/\b(form|field|input|modal|dialog|popup)s?\b|formulier|veld(en)?\b/i.test(message)) return [];
+  const names = facts.fields
+    .filter((field) => field.form >= 0 && field.visible && field.type !== "search")
+    .map((field) => field.label || field.name || field.selector);
+  return [...new Set(names.filter(Boolean))].slice(0, 30);
+}
+
+export function generateSpec(facts: PageFacts, scope: Scope): GeneratedSpec {
   const host = hostOf(facts.url);
   const title = facts.title.trim();
-  const stable = facts.sameOriginLinks === 0 && title.length > 0;
+  const stable = (scope.pageOnly || facts.sameOriginLinks === 0) && title.length > 0;
   const extractors = [
     `const title = extract((state) => state.document.title ?? "");`,
     `const lang = extract((state) => state.document.documentElement.lang ?? "");`,
@@ -55,7 +117,7 @@ export const hasTitle = always(() =>
 );`);
 
   if (stable) {
-    properties.push(`// Evidence: no links to another path on this host, so exploration stays on this document.
+    properties.push(`// Evidence: ${scope.pageOnly ? "the run is limited to this page" : "no links to another path on this host"}, so exploration stays on this document.
 // Hegel: pin the value we actually read, ${JSON.stringify(title)}.
 export const titleMatchesInspection = always(() =>
   eventually(() => title.current.trim() === ${JSON.stringify(title)}).within(5, "seconds"),
@@ -102,17 +164,54 @@ export const noNotFoundPage = always(
   () => !/\\b404\\b|page not found/i.test(title.current) && !path.current.endsWith("/404"),
 );`);
 
+  const pinned = scope.pageOnly
+    ? facts.fields.filter((field) => field.visible && !field.inShadowRoot && field.selector)
+    : [];
+  if (pinned.length) {
+    const selectors = [...new Set(pinned.map((field) => field.selector))];
+    extractors.push(
+      `const missingFields = extract((state) =>
+  ${JSON.stringify(selectors)}.filter(
+    (selector) => state.document.querySelector(selector) === null,
+  ),
+);`,
+    );
+    properties.push(`// Evidence: the inspection saw these fields. At least one stays on the page;
+// a form may hide others depending on what is chosen.
+export const formStaysOnPage = always(() =>
+  eventually(() => missingFields.current.length < ${selectors.length}).within(5, "seconds"),
+);`);
+    const limited = pinned.filter((field) => field.maxLength !== null);
+    if (limited.length) {
+      extractors.push(
+        `const limitedIsFilled = extract((state) =>
+  ${JSON.stringify(limited.map((field) => field.selector))}.some(
+    (selector) => Boolean((state.document.querySelector(selector) as HTMLInputElement | null)?.value),
+  ),
+);`,
+      );
+      extractors.push(
+        `const tooLong = extract((state) =>
+  ${JSON.stringify(limited.map((field) => [field.selector, field.maxLength]))}.filter(([selector, max]) =>
+    ((state.document.querySelector(String(selector)) as HTMLInputElement | null)?.value.length ?? 0) > Number(max),
+  ).map(([selector]) => String(selector)),
+);`,
+      );
+      properties.push(`// Evidence: these fields have a maxlength attribute.
+export const maxLengthIsRespected = always(() => tooLong.current.length === 0);
+export const maxLengthIsRespected_tested = always(() => !limitedIsFilled.current);`);
+    }
+  }
+
   const code = `// Bombadil specification for ${facts.url}
 // Generated from a ${facts.inspectedVia} inspection.
 // Each export is one property, grounded in that evidence. The judgment comes
 // from the Hegel skill (https://github.com/hegeldev/hegel-skill): pin observed
 // values when the page cannot navigate away, and include a reject check.
-// Defaults still watch for uncaught exceptions, console errors, and HTTP errors.
+// ${ACTIONS_NOTE}
 
 import { always, eventually } from "@antithesishq/bombadil";
 import { extract } from "@antithesishq/bombadil/browser";
-
-export * from "@antithesishq/bombadil/browser/defaults";
 
 ${extractors.join("\n")}
 
@@ -126,10 +225,9 @@ ${properties.join("\n\n")}
   };
 }
 
-export const BLANK_SPEC = `import { always } from "@antithesishq/bombadil";
+export const BLANK_SPEC = `// ${ACTIONS_NOTE}
+import { always } from "@antithesishq/bombadil";
 import { extract } from "@antithesishq/bombadil/browser";
-
-export * from "@antithesishq/bombadil/browser/defaults";
 
 const title = extract((state) => state.document.title ?? "");
 

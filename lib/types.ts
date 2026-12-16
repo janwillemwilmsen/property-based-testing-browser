@@ -26,7 +26,12 @@ export type Target = {
   projectId: string;
   name: string;
   originUrl: string;
+  /** Where originUrl redirected to when it was last inspected, or "". */
+  finalUrl: string;
+  /** Derived from the URL and pageOnly. One or more patterns, space separated. */
   allowUrl: string;
+  pageOnly: boolean;
+  allowSubmit: boolean;
   createdAt: string;
 };
 
@@ -60,6 +65,23 @@ export type TraceState = {
   violations: { property: string; message: string }[];
 };
 
+/** See lib/results.ts. */
+export type CheckResult = {
+  name: string;
+  /** unmeasured: it did not fail, and the script does not say when it applies. */
+  status: "failed" | "passed" | "untested" | "unmeasured";
+  /** States in which the situation of the check was there, or null. */
+  tested: number | null;
+  /** How many different values those states had, or null. */
+  situations: number | null;
+  failures: number;
+  firstState: number | null;
+};
+
+export type SkippedControl = { text: string; why: string };
+
+export type RunResults = { checks: CheckResult[]; skipped: SkippedControl[] };
+
 export type Run = {
   id: string;
   projectId: string;
@@ -87,6 +109,8 @@ export type Run = {
   finishedAt: string | null;
   createdAt: string;
   states: TraceState[];
+  /** null for runs from before this existed. */
+  results: RunResults | null;
   hasFrame?: boolean;
 };
 
@@ -98,6 +122,34 @@ export type Violation = {
   message: string;
   url: string;
   screenshot: string;
+};
+
+export type FieldFact = {
+  /** Index of the form on the page, or -1 for a field outside a form. */
+  form: number;
+  type: string;
+  label: string;
+  name: string;
+  /** Empty when nothing on the field is stable enough. */
+  selector: string;
+  placeholder: string;
+  required: boolean;
+  maxLength: number | null;
+  pattern: string;
+  options: string[];
+  visible: boolean;
+  inShadowRoot: boolean;
+};
+
+/** What appeared after the inspector clicked a button. */
+export type Revealed = {
+  button: string;
+  /** The button went to another page, so the app looked no further. */
+  leavesPage: boolean;
+  /** Heading or first text of a dialog that opened, or "". */
+  dialog: string;
+  fields: FieldFact[];
+  buttons: string[];
 };
 
 export type PageFacts = {
@@ -114,6 +166,9 @@ export type PageFacts = {
   linkCount: number;
   sameOriginLinks: number;
   buttonTexts: string[];
+  fields: FieldFact[];
+  submitTexts: string[];
+  revealed: Revealed[];
   inspectedVia: "chrome" | "fetch" | "none";
   note: string;
   blocked?: boolean;

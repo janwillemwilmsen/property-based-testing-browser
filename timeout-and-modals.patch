@@ -1,0 +1,1054 @@
+From f5aa565fe431f356387387b96acae7b3a9561cd8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 23:11:13 +0100
+Subject: [PATCH] Stream model answers, find hidden fields, and fuzz dialogs
+ and dropdowns
+
+- Model calls no longer stop after 60 seconds, leave room for thinking, retry
+  when the model is overloaded, and say what went wrong.
+- Inspection clicks a few safe buttons to find fields in dialogs and steps.
+- Runs click web component buttons with slotted text and choose options.
+---
+ README.md                |   3 +-
+ components/Workspace.tsx |  13 ++-
+ lib/agent.ts             |  11 ++-
+ lib/facts-expression.ts  |  96 ++++++++++++++++-----
+ lib/inspect.ts           |  92 ++++++++++++++++----
+ lib/llm-call.ts          | 181 +++++++++++++++++++++++++++++++++++++++
+ lib/llm.ts               |  53 ------------
+ lib/prompt.ts            |   7 +-
+ lib/scope.ts             | 117 +++++++++++++++++++++----
+ lib/specgen.ts           |  39 ++++++---
+ lib/types.ts             |  12 +++
+ tests/llm-call.test.ts   | 101 ++++++++++++++++++++++
+ tests/specgen.test.ts    |  17 ++++
+ 13 files changed, 614 insertions(+), 128 deletions(-)
+ create mode 100644 lib/llm-call.ts
+ create mode 100644 tests/llm-call.test.ts
+
+diff --git a/README.md b/README.md
+index c5c0e2a..6427ef2 100644
+--- a/README.md
++++ b/README.md
+@@ -65,7 +65,8 @@ With nothing configured, the chat still inspects the page and saves a spec from
+ - Projects, saved URLs, and Bombadil specs in SQLite (`data/app.db`, gitignored).
+ - Chat that inspects the page in Chrome (or with a plain HTTP fetch if Chrome is busy) and saves a spec you can edit, accept, or reject.
+ - Each saved URL has two settings. **This page only** (on by default) skips every link and limits Bombadil to that exact page with `--allow-url`. **Allow form submits** (off by default) decides whether a run clicks submit buttons and presses Enter. `lib/scope.ts` applies them when a run starts, to every script, so they hold whatever the model wrote. It removes `export *` from Bombadil’s defaults and adds a filtered version of the default actions. URLs and scripts that were saved earlier get the same treatment. A script that defines its own `Click` actions keeps those, and the app then adds no actions. A button that navigates or sends data from its own script cannot be recognised as a link or a submit. Bombadil returns to the page after such a navigation.
+-- Page inspection lists every field (label, type, selector, required, maximum length, options) but not what is filled in, so the model can write properties about the form.
++- Page inspection lists every field (label, type, selector, required, maximum length, options) but not what is filled in, so the model can write properties about the form. It also clicks up to five buttons, one at a time, to find fields in dialogs and later steps. It skips links, submit buttons and buttons that sound like they buy, send, delete or sign out, and the reply names the buttons that showed something.
++- Model answers are streamed. A request stops after three minutes of silence, not after a fixed minute. An overloaded or rate-limited model is tried three times, and the reply says which of these it was.
+ - A run starts `bombadil browser test --no-sandbox` against the saved URL and the saved spec. Headless is the default (`--headless`). Uncheck Headless to omit that flag and pass `--chrome-variant full`. The log streams into the page. While the run is going, the app polls Chrome’s DevTools port and shows JPEG frames. Live view works in both modes.
+ - Extra HTTP headers (`Name=value`) and cookies (`name=value` or a full `Set-Cookie` line) are stored per project and passed as `--header` and `--cookie`, including on reproduce. Page inspection sends the same values, both through Chrome DevTools and through the fetch fallback. Secret-looking header values and every cookie are masked in the UI and in the logged command.
+ - Each project has a User-Agent preset: real Chrome for this install (the default), Bombadil’s own Chrome string, or a custom string. Bombadil 0.8.1 has no user-agent flag, so the app passes Chrome’s `--user-agent` through `scripts/chrome-wrapper.sh` for both headless and headed runs. That changes `navigator.userAgent` as well as the HTTP header. The run log prints the effective string. Accept-Language stays `en-US,en;q=0.9`. `sec-ch-ua` already names Google Chrome in both modes; a custom string does not rewrite those client hints.
+diff --git a/components/Workspace.tsx b/components/Workspace.tsx
+index fb2d813..fe5cc8d 100644
+--- a/components/Workspace.tsx
++++ b/components/Workspace.tsx
+@@ -18,6 +18,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
+   const [url, setUrl] = useState("");
+   const [message, setMessage] = useState("");
+   const [busy, setBusy] = useState(false);
++  const [waited, setWaited] = useState(0);
+   const [selectedId, setSelectedId] = useState<string | null>(null);
+   const [title, setTitle] = useState("");
+   const [code, setCode] = useState("");
+@@ -69,6 +70,16 @@ export default function Workspace({ projectId }: { projectId: string }) {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [projectId]);
+ 
++  useEffect(() => {
++    if (!busy) return;
++    const started = Date.now();
++    const timer = setInterval(() => setWaited(Math.round((Date.now() - started) / 1000)), 1000);
++    return () => {
++      clearInterval(timer);
++      setWaited(0);
++    };
++  }, [busy]);
++
+   useEffect(() => {
+     const node = scroller.current;
+     if (node) node.scrollTop = node.scrollHeight;
+@@ -411,7 +422,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
+                 </div>
+               );
+             })}
+-            {busy ? <p className="meta">Inspecting the page and drafting properties…</p> : null}
++            {busy ? <p className="meta">{`Inspecting the page and drafting properties… ${waited}s. This can take a few minutes.`}</p> : null}
+           </div>
+           <form className="composer" onSubmit={(event) => void send(event)}>
+             {error ? <p className="alert">{error}</p> : null}
+diff --git a/lib/agent.ts b/lib/agent.ts
+index 33dfc79..d73f38d 100644
+--- a/lib/agent.ts
++++ b/lib/agent.ts
+@@ -1,6 +1,7 @@
+ import { addMessage, createScript, createTarget, getProject, getRun, listSkillToggles, listTargets, listViolations, readLlmSettings, recentMessages, updateTarget } from "./db";
+ import { inspectUrl } from "./inspect";
+-import { completeWithLlm, resolveLlm, type LlmMode } from "./llm";
++import { resolveLlm, type LlmMode } from "./llm";
++import { callModel } from "./llm-call";
+ import { systemPrompt } from "./prompt";
+ import { describeScope, modelSpecProblem } from "./scope";
+ import { draftSkillPrompt, investigateSkillPrompt } from "./skills";
+@@ -152,12 +153,12 @@ export async function chat(projectId: string, message: string, targetId = ""): P
+       const system = `${systemPrompt(scope)}\n\n${skills.text}`;
+       const check = (candidate: Draft | null) =>
+         candidate ? validateSpec(candidate.code) ?? modelSpecProblem(candidate.code, scope) : "The model did not return a spec";
+-      let parsed = parseModel(await completeWithLlm(llm, system, userPrompt));
++      let parsed = parseModel(await callModel(llm, system, userPrompt));
+       let problem = check(parsed);
+       if (problem) {
+         // One more try with the reason, before falling back to the local spec.
+         const retry = `${userPrompt}\n\nYour previous answer was refused: ${problem}. Write the complete JSON again without that problem.${parsed ? `\n\nPrevious code:\n${parsed.code}` : ""}`;
+-        parsed = parseModel(await completeWithLlm(llm, system, retry));
++        parsed = parseModel(await callModel(llm, system, retry));
+         problem = check(parsed);
+       }
+       if (!parsed || problem) {
+@@ -186,6 +187,8 @@ export async function chat(projectId: string, message: string, targetId = ""): P
+     ? `Skills used: ${skills.used.join(", ")}${mode === "stub" ? " (local generator; the skill files were not sent to a model)" : ""}.`
+     : "Skills used: none. Disabled skills contributed only a one-line fallback.";
+   if (facts.blocked) draft.reply = `${facts.note}\n\n${draft.reply}`;
++  const opened = facts.revealed.map((item) => `"${item.button}"${item.leavesPage ? " (goes to another page)" : ""}`);
++  if (opened.length) draft.reply = `${draft.reply}\n\nTo find hidden fields, the inspection clicked: ${opened.join(", ")}.`;
+   const scopeNote = `Scope of a run: ${describeScope(scope)}. The app enforces this. Change it under the URL.`;
+   draft.reply = `${draft.reply}\n\n${scopeNote}\n\n${skillNote}`;
+ 
+@@ -225,7 +228,7 @@ export async function explainRun(runId: string): Promise<{ content: string; skil
+     ].join("\n\n");
+   } else {
+     try {
+-      const answer = await completeWithLlm(
++      const answer = await callModel(
+         llm,
+         `Explain a Bombadil run for the person who owns the site. ${skills.text}`,
+         brief,
+diff --git a/lib/facts-expression.ts b/lib/facts-expression.ts
+index 91afbeb..483fd96 100644
+--- a/lib/facts-expression.ts
++++ b/lib/facts-expression.ts
+@@ -1,23 +1,6 @@
+-/**
+- * Runs inside the inspected page and returns PageFacts fields. It describes
+- * any form: nothing in here knows about a particular site. It never returns
+- * what is filled in, only what the fields are.
+- */
+-export const FACTS_EXPRESSION = `(() => {
+-  const links = [...document.querySelectorAll("a[href]")];
+-  let sameOriginLinks = 0;
+-  for (const anchor of links) {
+-    try {
+-      const url = new URL(anchor.href, location.href);
+-      if (url.hostname === location.hostname && url.pathname !== location.pathname) sameOriginLinks += 1;
+-    } catch {}
+-  }
++// Shared by the expressions below. All of it runs inside the page.
++const HELPERS = `
+   const clean = (text, max) => (text || "").replace(/\\s+/g, " ").trim().slice(0, max);
+-  const h1s = [...document.querySelectorAll("h1")]
+-    .map((el) => (el.textContent || "").trim())
+-    .filter(Boolean)
+-    .slice(0, 6);
+-
+   const controls = [];
+   const visit = (root, shadow) => {
+     for (const el of root.querySelectorAll("*")) {
+@@ -65,6 +48,42 @@ export const FACTS_EXPRESSION = `(() => {
+       visible: el.getClientRects().length > 0,
+       inShadowRoot: shadow,
+     }));
++  // The text of a button. In a web component the text can sit on its host.
++  const textOf = (el) => clean(el.innerText || el.getAttribute("aria-label") || el.getRootNode().host?.innerText || el.value || el.alt, 60);
++  const shown = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
++  const closest = (el, selector) => {
++    for (let node = el; node; node = node.getRootNode().host) {
++      const match = node.closest(selector);
++      if (match) return match;
++    }
++    return null;
++  };
++  // Buttons that may be clicked to look around.
++  const RISKY = /\\b(delete|remove|buy|pay|order|checkout|send|submit|cancel|log ?out|sign ?out|unsubscribe|accept|agree|confirm|verwijder|koop|betaal|bestel|verstuur|verzend|annuleer|uitloggen|afmelden|opzeggen|accepteer|akkoord|bevestig)/i;
++  const lookAround = () => controls.map(([el]) => el).filter((el) =>
++    el.localName === "button" && !el.disabled && !isSubmit(el) && shown(el) && !closest(el, "a[href]") &&
++    textOf(el) && !RISKY.test(textOf(el)));
++`;
++
++/**
++ * Runs inside the inspected page and returns PageFacts fields. It describes
++ * any form: nothing in here knows about a particular site. It never returns
++ * what is filled in, only what the fields are.
++ */
++export const FACTS_EXPRESSION = `(() => {
++  const links = [...document.querySelectorAll("a[href]")];
++  let sameOriginLinks = 0;
++  for (const anchor of links) {
++    try {
++      const url = new URL(anchor.href, location.href);
++      if (url.hostname === location.hostname && url.pathname !== location.pathname) sameOriginLinks += 1;
++    } catch {}
++  }
++  ${HELPERS}
++  const h1s = [...document.querySelectorAll("h1")]
++    .map((el) => (el.textContent || "").trim())
++    .filter(Boolean)
++    .slice(0, 6);
+ 
+   return {
+     title: document.title || "",
+@@ -77,12 +96,43 @@ export const FACTS_EXPRESSION = `(() => {
+     inputCount: document.querySelectorAll("input, textarea, select").length,
+     linkCount: links.length,
+     sameOriginLinks,
+-    buttonTexts: [...document.querySelectorAll("button")]
+-      .map((button) => (button.innerText || "").trim())
++    buttonTexts: [...new Set(controls.map(([el]) => el).filter((el) => el.localName === "button" && shown(el)).map(textOf))]
+       .filter(Boolean)
+-      .slice(0, 8),
++      .slice(0, 20),
+     fields,
+-    submitTexts: controls.filter(([el]) => isSubmit(el)).map(([el]) => clean(el.innerText || el.value || el.alt, 60)).slice(0, 8),
++    submitTexts: controls.filter(([el]) => isSubmit(el)).map(([el]) => textOf(el)).slice(0, 8),
+     finalUrl: location.href,
+   };
+ })()`;
++
++/** Names of buttons that may show more fields: those in a form come first. */
++export const REVEAL_CANDIDATES = `(() => {
++  ${HELPERS}
++  const score = (el) =>
++    (closest(el, "form") ? 2 : 0) + (/^(dialog|true|menu)$/.test(el.getAttribute("aria-haspopup") || "") ? 1 : 0) +
++    (closest(el, "main") ? 1 : 0) - (closest(el, "nav, header, footer") ? 3 : 0);
++  const scored = lookAround().map((el) => [textOf(el), score(el)]).filter(([, value]) => value > 0);
++  return [...new Set(scored.sort((a, b) => b[1] - a[1]).map(([text]) => text))].slice(0, 5);
++})()`;
++
++export function clickExpression(name: string): string {
++  return `(() => {
++  ${HELPERS}
++  const el = lookAround().find((item) => textOf(item) === ${JSON.stringify(name)});
++  if (el) el.click();
++  return Boolean(el);
++})()`;
++}
++
++export const pageStateExpression = `(() => {
++  ${HELPERS}
++  const open = [...document.querySelectorAll("*")].filter((el) =>
++    (el.matches("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]") || /(^|-)(dialog|modal)$/.test(el.localName)) &&
++    clean(el.innerText, 80) && (shown(el) || [...el.querySelectorAll("*")].some(shown)));
++  return {
++    place: location.origin + location.pathname,
++    dialog: open.map((el) => clean((el.querySelector("h1, h2, h3") || el).innerText, 80)).join(" | "),
++    fields: fields.filter((field) => field.visible),
++    buttons: [...new Set(controls.filter(([el]) => el.localName === "button" && shown(el)).map(([el]) => textOf(el)).filter(Boolean))],
++  };
++})()`;
+diff --git a/lib/inspect.ts b/lib/inspect.ts
+index 52d0176..e133bad 100644
+--- a/lib/inspect.ts
++++ b/lib/inspect.ts
+@@ -1,9 +1,9 @@
+ import { cookiePair, detectWaf, type AccessSettings } from "./access";
+-import type { PageFacts } from "./types";
++import type { FieldFact, PageFacts, Revealed } from "./types";
+ import { debuggerBase } from "./cdp";
+ import { CdpPage } from "./cdp";
+ import { chromePath, ensureChrome } from "./chrome";
+-import { FACTS_EXPRESSION } from "./facts-expression";
++import { FACTS_EXPRESSION, REVEAL_CANDIDATES, clickExpression, pageStateExpression } from "./facts-expression";
+ import { hasActiveRun } from "./runner";
+ import { ACCEPT_LANGUAGE, readChromeVersion, resolveUserAgent, userAgentMetadata, type UaDecision } from "./ua";
+ 
+@@ -24,6 +24,7 @@ function emptyFacts(url: string, note: string): PageFacts {
+     buttonTexts: [],
+     fields: [],
+     submitTexts: [],
++    revealed: [],
+     inspectedVia: "none",
+     note,
+   };
+@@ -80,6 +81,7 @@ export function factsFromHtml(url: string, html: string, note: string): PageFact
+     buttonTexts: [],
+     fields: [],
+     submitTexts: [],
++    revealed: [],
+     inspectedVia: "fetch",
+     note,
+   };
+@@ -166,8 +168,8 @@ async function openTarget(url: string): Promise<{ id: string; webSocketDebuggerU
+  * Waits until the page stops changing, for at most six seconds. Apps that
+  * render in the browser often have no form yet when the document is ready.
+  */
+-async function settle(page: CdpPage): Promise<void> {
+-  const deadline = Date.now() + 6_000;
++async function settle(page: CdpPage, maxMs = 6_000): Promise<void> {
++  const deadline = Date.now() + maxMs;
+   let previous = "";
+   let same = 0;
+   while (Date.now() < deadline) {
+@@ -183,6 +185,71 @@ async function settle(page: CdpPage): Promise<void> {
+   }
+ }
+ 
++async function evaluate<T>(page: CdpPage, expression: string): Promise<T | undefined> {
++  const result = (await page.send("Runtime.evaluate", { expression, returnByValue: true })) as { result?: { value?: T } };
++  return result.result?.value;
++}
++
++async function openPage(page: CdpPage, url: string): Promise<void> {
++  await page.send("Page.navigate", { url });
++  const deadline = Date.now() + 12_000;
++  while (Date.now() < deadline) {
++    const ready = await evaluate<string>(page, "document.readyState");
++    if (ready === "complete" || ready === "interactive") break;
++    await new Promise((resolve) => setTimeout(resolve, 250));
++  }
++  await settle(page);
++}
++
++type PageState = { place: string; dialog: string; fields: FieldFact[]; buttons: string[] };
++
++/**
++ * Clicks a few buttons, one at a time, to see the fields that they show: a
++ * dialog, a next step, an expanded section. It skips links, submit buttons and
++ * buttons that sound like they buy, send, delete or sign out, and it fills in
++ * nothing. The page is loaded again after every click that changed it.
++ */
++async function revealHidden(page: CdpPage, facts: PageFacts): Promise<Revealed[]> {
++  const found: Revealed[] = [];
++  const deadline = Date.now() + 40_000;
++  const key = (field: FieldFact) => `${field.type}|${field.selector}|${field.label}`;
++  try {
++    const names = (await evaluate<string[]>(page, REVEAL_CANDIDATES)) ?? [];
++    for (const name of names) {
++      if (Date.now() > deadline) break;
++      const before = await evaluate<PageState>(page, pageStateExpression);
++      if (!before) break;
++      let after: PageState | undefined;
++      try {
++        if (!(await evaluate<boolean>(page, clickExpression(name)))) continue;
++        await new Promise((resolve) => setTimeout(resolve, 600));
++        await settle(page, 2_500);
++        after = await evaluate<PageState>(page, pageStateExpression);
++      } catch {
++        // An alert or confirm blocks the page until somebody answers it.
++        await page.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => undefined);
++      }
++      if (!after) {
++        await openPage(page, facts.finalUrl);
++        continue;
++      }
++      const known = new Set(before.fields.map(key));
++      const fields = after.fields.filter((field) => !known.has(key(field)));
++      const leavesPage = after.place !== before.place;
++      const dialog = after.dialog === before.dialog ? "" : after.dialog;
++      if (leavesPage) found.push({ button: name, leavesPage, dialog: "", fields: [], buttons: [] });
++      else if (fields.length || dialog) {
++        const buttons = after.buttons.filter((button) => !before.buttons.includes(button)).slice(0, 8);
++        found.push({ button: name, leavesPage, dialog, fields, buttons });
++      }
++      if (leavesPage || fields.length || dialog) await openPage(page, facts.finalUrl);
++    }
++  } catch {
++    // This step only adds evidence. Without it, the inspection is still valid.
++  }
++  return found;
++}
++
+ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDecision): Promise<PageFacts> {
+   await ensureChrome();
+   const target = await openTarget("about:blank");
+@@ -213,17 +280,7 @@ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDeci
+         url,
+       });
+     }
+-    await page.send("Page.navigate", { url });
+-    const deadline = Date.now() + 12_000;
+-    while (Date.now() < deadline) {
+-      const ready = (await page.send("Runtime.evaluate", {
+-        expression: "document.readyState",
+-        returnByValue: true,
+-      })) as { result?: { value?: string } };
+-      if (ready.result?.value === "complete" || ready.result?.value === "interactive") break;
+-      await new Promise((resolve) => setTimeout(resolve, 250));
+-    }
+-    await settle(page);
++    await openPage(page, url);
+     const evaluated = (await page.send("Runtime.evaluate", {
+       expression: FACTS_EXPRESSION,
+       returnByValue: true,
+@@ -248,10 +305,13 @@ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDeci
+       buttonTexts: Array.isArray(value.buttonTexts) ? value.buttonTexts.map(String) : [],
+       fields: Array.isArray(value.fields) ? value.fields : [],
+       submitTexts: Array.isArray(value.submitTexts) ? value.submitTexts.map(String) : [],
++      revealed: [],
+       inspectedVia: "chrome",
+       note: "",
+     };
+-    return applyBlock(facts, {}, access, ua);
++    applyBlock(facts, {}, access, ua);
++    if (!facts.blocked) facts.revealed = await revealHidden(page, facts);
++    return facts;
+   } finally {
+     page.close();
+     await fetch(`${debuggerBase()}/json/close/${target.id}`).catch(() => undefined);
+diff --git a/lib/llm-call.ts b/lib/llm-call.ts
+new file mode 100644
+index 0000000..70d3507
+--- /dev/null
++++ b/lib/llm-call.ts
+@@ -0,0 +1,181 @@
++/**
++ * Calls a chat model and returns its full text. Keep this file free of runtime
++ * imports, so that the tests can load it.
++ *
++ * The answer is streamed. A long answer is normal (a model can think for
++ * minutes), so there is no short limit on the whole call: it only stops when
++ * nothing at all arrives for a while.
++ */
++export type LlmEndpoint = { mode: string; label: string; model: string; apiKey: string; baseUrl: string };
++
++export type CallLimits = { idleMs: number; totalMs: number; retries: number; backoffMs: number };
++
++export const LIMITS: CallLimits = { idleMs: 180_000, totalMs: 900_000, retries: 2, backoffMs: 3_000 };
++
++// Thinking counts towards this limit on current Claude models.
++const MAX_TOKENS = 32_000;
++const FALLBACK_MAX_TOKENS = 8_000;
++
++class ModelError extends Error {
++  readonly retryable: boolean;
++  readonly waitMs: number;
++  readonly status: number;
++
++  constructor(message: string, retryable: boolean, waitMs = 0, status = 0) {
++    super(message);
++    this.retryable = retryable;
++    this.waitMs = waitMs;
++    this.status = status;
++  }
++}
++
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
++
++export async function callModel(
++  endpoint: LlmEndpoint,
++  system: string,
++  user: string,
++  limits: CallLimits = LIMITS,
++): Promise<string> {
++  let maxTokens = MAX_TOKENS;
++  for (let attempt = 0; ; attempt += 1) {
++    try {
++      return await callOnce(endpoint, system, user, maxTokens, limits);
++    } catch (error) {
++      if (!(error instanceof ModelError)) throw error;
++      if (error.status === 400 && /max_tokens/.test(error.message) && maxTokens !== FALLBACK_MAX_TOKENS) {
++        maxTokens = FALLBACK_MAX_TOKENS; // an older model with a lower limit
++        continue;
++      }
++      if (!error.retryable || attempt >= limits.retries) throw error;
++      await sleep(Math.min(error.waitMs || limits.backoffMs * 2 ** attempt, 60_000));
++    }
++  }
++}
++
++async function callOnce(
++  endpoint: LlmEndpoint,
++  system: string,
++  user: string,
++  maxTokens: number,
++  limits: CallLimits,
++): Promise<string> {
++  const anthropic = endpoint.mode === "anthropic";
++  const name = anthropic ? "Anthropic" : endpoint.label;
++  const abort = new AbortController();
++  let stopped = "";
++  const stop = (reason: string) => {
++    stopped = reason;
++    abort.abort();
++  };
++  const seconds = (ms: number) => `${Math.round(ms / 1000)} seconds`;
++  const total = setTimeout(() => stop(`${name} was still answering after ${seconds(limits.totalMs)}`), limits.totalMs);
++  let idle: ReturnType<typeof setTimeout> | undefined;
++  const alive = () => {
++    clearTimeout(idle);
++    idle = setTimeout(() => stop(`${name} sent nothing for ${seconds(limits.idleMs)}`), limits.idleMs);
++  };
++  alive();
++  try {
++    const response = await fetch(anthropic ? endpoint.baseUrl : `${endpoint.baseUrl}/chat/completions`, {
++      method: "POST",
++      signal: abort.signal,
++      headers: {
++        "content-type": "application/json",
++        ...(anthropic
++          ? { "x-api-key": endpoint.apiKey, "anthropic-version": "2023-06-01" }
++          : endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
++      },
++      body: JSON.stringify(
++        anthropic
++          ? { model: endpoint.model, max_tokens: maxTokens, stream: true, system, messages: [{ role: "user", content: user }] }
++          : {
++              model: endpoint.model,
++              temperature: 0.2,
++              stream: true,
++              ...(endpoint.mode === "openai" ? { response_format: { type: "json_object" } } : {}),
++              messages: [{ role: "system", content: system }, { role: "user", content: user }],
++            },
++      ),
++    });
++    if (!response.ok) throw await refusal(name, response);
++    const answer = { text: "", cutOff: false };
++    const read = anthropic ? readAnthropic : readChat;
++    if (!/event-stream/.test(response.headers.get("content-type") ?? "") || !response.body) {
++      read(name, (await response.json()) as Json, answer); // the endpoint does not stream
++    } else {
++      const decoder = new TextDecoder();
++      let buffer = "";
++      const line = (value: string) => {
++        const data = /^data:\s*(.*)$/.exec(value.trim())?.[1];
++        if (!data || data === "[DONE]") return;
++        let event: Json;
++        try {
++          event = JSON.parse(data) as Json;
++        } catch {
++          return;
++        }
++        read(name, event, answer);
++      };
++      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
++        alive();
++        buffer += decoder.decode(chunk, { stream: true });
++        const lines = buffer.split("\n");
++        buffer = lines.pop() ?? "";
++        lines.forEach(line);
++      }
++      line(buffer);
++    }
++    if (answer.cutOff) throw new ModelError(`${name} reached its output limit before the spec was complete`, false);
++    return answer.text;
++  } catch (error) {
++    if (stopped) throw new ModelError(stopped, false);
++    if (error instanceof ModelError) throw error;
++    const cause = (error as { cause?: { code?: string } }).cause?.code;
++    throw new ModelError(`could not reach ${name}${cause ? `: ${cause}` : ""}`, true);
++  } finally {
++    clearTimeout(total);
++    clearTimeout(idle);
++  }
++}
++
++type Json = any;
++type Answer = { text: string; cutOff: boolean };
++
++function explain(name: string, status: number, type: string, detail: string): ModelError {
++  const tail = detail ? `: ${detail.slice(0, 200)}` : "";
++  if (status === 529 || type === "overloaded_error") {
++    return new ModelError(`${name} is overloaded right now (529). Try again in a few minutes`, true, 0, 529);
++  }
++  if (status === 429 || type === "rate_limit_error") {
++    return new ModelError(`${name} refused the request because of a rate or spend limit (429)${tail}`, true, 0, 429);
++  }
++  if (status === 401 || status === 403) {
++    return new ModelError(`${name} refused the API key (${status}). Check it under Settings`, false, 0, status);
++  }
++  return new ModelError(`${name} returned ${status || type || "an error"}${tail}`, status >= 500, 0, status);
++}
++
++async function refusal(name: string, response: Response): Promise<ModelError> {
++  const body = (await response.json().catch(() => null)) as Json;
++  const error = explain(name, response.status, String(body?.error?.type ?? ""), String(body?.error?.message ?? ""));
++  const wait = Number(response.headers.get("retry-after")) * 1000;
++  return new ModelError(error.message, error.retryable, wait > 0 ? wait : 0, response.status);
++}
++
++/** Handles a stream event as well as a whole answer. Thinking is skipped. */
++function readAnthropic(name: string, event: Json, answer: Answer): void {
++  if (event.type === "error") throw explain(name, 0, String(event.error?.type ?? ""), String(event.error?.message ?? ""));
++  if (event.delta?.type === "text_delta") answer.text += event.delta.text ?? "";
++  if (Array.isArray(event.content)) {
++    answer.text += event.content.filter((part: Json) => part.type === "text").map((part: Json) => part.text).join("\n");
++  }
++  if ((event.delta?.stop_reason ?? event.stop_reason) === "max_tokens") answer.cutOff = true;
++}
++
++function readChat(name: string, event: Json, answer: Answer): void {
++  if (event.error) throw explain(name, Number(event.error.code) || 0, String(event.error.type ?? ""), String(event.error.message ?? ""));
++  const choice = event.choices?.[0];
++  answer.text += choice?.delta?.content ?? choice?.message?.content ?? "";
++  if (choice?.finish_reason === "length") answer.cutOff = true;
++}
+diff --git a/lib/llm.ts b/lib/llm.ts
+index ed6f68a..5693267 100644
+--- a/lib/llm.ts
++++ b/lib/llm.ts
+@@ -224,56 +224,3 @@ export function applySettingsUpdate(current: LlmSettings, update: SettingsUpdate
+   }
+   return next;
+ }
+-
+-export async function completeWithLlm(resolved: ResolvedLlm, system: string, user: string): Promise<string> {
+-  if (resolved.mode === "anthropic") return callAnthropic(resolved, system, user);
+-  if (resolved.mode === "openai" || resolved.mode === "compatible") return callChat(resolved, system, user);
+-  throw new Error("No model is configured");
+-}
+-
+-async function callAnthropic(resolved: ResolvedLlm, system: string, user: string): Promise<string> {
+-  const response = await fetch(resolved.baseUrl, {
+-    method: "POST",
+-    signal: AbortSignal.timeout(60_000),
+-    headers: {
+-      "content-type": "application/json",
+-      "x-api-key": resolved.apiKey,
+-      "anthropic-version": "2023-06-01",
+-    },
+-    body: JSON.stringify({
+-      model: resolved.model,
+-      max_tokens: 8000,
+-      system,
+-      messages: [{ role: "user", content: user }],
+-    }),
+-  });
+-  if (!response.ok) throw new Error(`Anthropic returned ${response.status}`);
+-  const body = (await response.json()) as { content?: { type: string; text?: string }[] };
+-  return (body.content ?? []).map((part) => part.text ?? "").join("\n");
+-}
+-
+-async function callChat(resolved: ResolvedLlm, system: string, user: string): Promise<string> {
+-  const response = await fetch(`${resolved.baseUrl}/chat/completions`, {
+-    method: "POST",
+-    signal: AbortSignal.timeout(60_000),
+-    headers: {
+-      "content-type": "application/json",
+-      ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
+-    },
+-    body: JSON.stringify({
+-      model: resolved.model,
+-      temperature: 0.2,
+-      ...(resolved.mode === "openai" ? { response_format: { type: "json_object" } } : {}),
+-      messages: [
+-        { role: "system", content: system },
+-        { role: "user", content: user },
+-      ],
+-    }),
+-  });
+-  if (!response.ok) {
+-    const who = resolved.mode === "openai" ? "OpenAI" : "The endpoint";
+-    throw new Error(`${who} returned ${response.status}`);
+-  }
+-  const body = (await response.json()) as { choices?: { message?: { content?: string } }[] };
+-  return body.choices?.[0]?.message?.content ?? "";
+-}
+diff --git a/lib/prompt.ts b/lib/prompt.ts
+index fba51d6..03c9c1b 100644
+--- a/lib/prompt.ts
++++ b/lib/prompt.ts
+@@ -21,7 +21,8 @@ WHAT TO TEST
+ - If the person asks for something specific, test that first.
+ - If the page has fields, most properties should be about the form: conditional fields, accepted and rejected values, error messages, limits, counters. Title, language and h1 checks are filler: at most one, and only if nothing better is left.
+ - Use only fields, selectors and texts from the evidence. Use the given selector. Where it is missing, find the field by its label text. Never use an id that looks random.
+-- You have seen the page in one state. Do not claim behaviour that you did not see (an exact error text, a validation rule): base such a property on something general, such as "a value without @ is not accepted", and say in a comment that it is an assumption.
++- The evidence also says which fields and dialogs appear after a button is clicked. They are absent when the page opens, and the run opens and closes them by clicking around. A property about them must hold while they are absent: return null or true then.
++- Apart from that, you have seen the page in one state. Do not claim behaviour that you did not see (an exact error text, a validation rule): base such a property on something general, such as "a value without @ is not accepted", and say in a comment that it is an assumption.
+ 
+ SYNTAX you may use, and nothing else
+ - import { always, eventually, now, next } from "@antithesishq/bombadil"
+@@ -41,6 +42,10 @@ SYNTAX you may use, and nothing else
+   export const typePostcode = actions(() => focused.current === "postcode"
+     ? [{ TypeText: { text: { Regexp: "[1-9][0-9]{3} [A-Z]{2}" } } }, { TypeText: { text: { Regexp: "[a-z]{1,3}" } } }, { PressKey: { code: 8 } }]
+     : []);
++  When a field has no selector or name, go by its label, both in extract and for the focused field:
++  const labelOf = (el: Element | null) => (el as HTMLInputElement | null)?.labels?.[0]?.textContent?.trim() ?? "";
++  const focusedLabel = extract((state) => labelOf(state.document.activeElement));
++- The app picks random options in <select> fields and random dates. Do not write actions for those.
+   Regexp uses Rust syntax, without anchors or lookaround. Key codes: 8 Backspace, 9 Tab.
+ 
+ Export only formulas and action generators. Do not export raw cells, strings, or helpers. Do not import Node, Playwright, fast-check, or @hegeldev/hegel.
+diff --git a/lib/scope.ts b/lib/scope.ts
+index a690117..4a5823f 100644
+--- a/lib/scope.ts
++++ b/lib/scope.ts
+@@ -135,6 +135,7 @@ import {
+   actions as appActions,
+   extract as appExtract,
+   getFingerprint as appFingerprint,
++  registerCustomAction as appCustomAction,
+   weighted as appWeighted,
+ } from "@antithesishq/bombadil/browser";
+ import { defaultActions as appDefaults } from "@antithesishq/bombadil/browser/defaults";
+@@ -143,24 +144,37 @@ const APP_PAGE_ONLY: boolean = ${scope.pageOnly};
+ const APP_ALLOW_SUBMIT: boolean = ${scope.allowSubmit};
+ const APP_PAGES: string[] = ${JSON.stringify(scope.pageOnly ? pages : [])};
+ 
++/** Like closest(), but also looks outside the web component of an element. */
++const appClosest = (element: Element, selector: string): Element | null => {
++  for (let node: Element | null = element; node; node = (node.getRootNode() as ShadowRoot).host ?? null) {
++    const match = node.closest(selector);
++    if (match) return match;
++  }
++  return null;
++};
++const appLeavesPage = (window: Window, element: Element): boolean => {
++  const link = appClosest(element, "a[href], area[href]") as HTMLAnchorElement | null;
++  if (!link || /^javascript:/i.test(link.getAttribute("href") ?? "")) return false;
++  // "#section" stays here. "#/route" is a page of a single-page app.
++  const [base, hash] = link.href.split("#");
++  return base !== window.location.href.split("#")[0] || hash === undefined || /^[/!]/.test(hash);
++};
++const appSubmits = (element: Element): boolean => {
++  const label = element.closest("label") as HTMLLabelElement | null;
++  const control = (element.closest("button, input") ?? label?.control) as HTMLButtonElement | null;
++  if (!control) return false;
++  // A <button> without a type is a submit button too, and .type says so.
++  if (control.form) return /^(submit|image)$/.test(control.type);
++  // Inside a web component there is no .form, so go by what the author wrote.
++  const host = (control.getRootNode() as ShadowRoot).host as Element | undefined;
++  const says = [control.getAttribute("type"), host?.getAttribute("type")];
++  return Boolean(host) && says.includes("submit") && appClosest(control, "form") !== null;
++};
++const appIsBlocked = (window: Window, element: Element): boolean =>
++  (APP_PAGE_ONLY && appLeavesPage(window, element)) || (!APP_ALLOW_SUBMIT && appSubmits(element));
++
+ /** Clickable elements in view that would leave the page or submit a form. */
+ const appBlocked = appExtract((state) => {
+-  const here = state.window.location.href.split("#")[0];
+-  const leavesPage = (element: Element): boolean => {
+-    const link = element.closest<HTMLAnchorElement>("a[href], area[href]");
+-    if (!link) return false;
+-    const href = link.getAttribute("href") ?? "";
+-    if (/^javascript:/i.test(href)) return false;
+-    // "#section" stays here. "#/route" is a page of a single-page app.
+-    const [base, hash] = [link.href.split("#")[0], link.href.split("#")[1]];
+-    return base !== here || hash === undefined || /^[/!]/.test(hash);
+-  };
+-  const submits = (element: Element): boolean => {
+-    const label = element.closest("label") as HTMLLabelElement | null;
+-    const control = (element.closest("button, input") ?? label?.control) as HTMLButtonElement | null;
+-    // A <button> without a type is a submit button too, and .type says so.
+-    return Boolean(control?.form) && /^(submit|image)$/.test(control!.type);
+-  };
+   const blocked: ReturnType<typeof appFingerprint>[] = [];
+   const visit = (root: Document | ShadowRoot) => {
+     for (const element of Array.from(root.querySelectorAll("*"))) {
+@@ -170,7 +184,7 @@ const appBlocked = appExtract((state) => {
+         if (inner) visit(inner);
+       }
+       if (!element.matches("a, area, button, input, label, [role]")) continue;
+-      if (!((APP_PAGE_ONLY && leavesPage(element)) || (!APP_ALLOW_SUBMIT && submits(element)))) continue;
++      if (!appIsBlocked(state.window, element)) continue;
+       const box = element.getBoundingClientRect();
+       const inFrame = element.ownerDocument !== state.document;
+       const inView = box.bottom > 0 && box.right > 0 && box.top < state.window.innerHeight && box.left < state.window.innerWidth;
+@@ -217,11 +231,80 @@ const appTyping = appActions(() => {
+   return text ? [{ TypeText: { text: { Regexp: text } } }] : [];
+ });
+ 
++/**
++ * Buttons in web components whose text comes from outside the component.
++ * Bombadil 0.8.1 takes that text for something that covers the button, and
++ * skips it.
++ */
++const appSlottedButtons = appExtract((state) => {
++  const found: { fingerprint: ReturnType<typeof appFingerprint>; point: { x: number; y: number } }[] = [];
++  const visit = (root: Document | ShadowRoot) => {
++    for (const element of Array.from(root.querySelectorAll("*"))) {
++      if (element.shadowRoot) visit(element.shadowRoot);
++      if (!(root instanceof ShadowRoot) || !element.matches("button:not(:disabled)")) continue;
++      const box = element.getBoundingClientRect();
++      const point = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
++      if (!box.width || !box.height || appIsBlocked(state.window, element)) continue;
++      let hit = state.document.elementFromPoint(point.x, point.y);
++      while (hit?.shadowRoot) {
++        const inner: Element | null = hit.shadowRoot.elementFromPoint(point.x, point.y);
++        if (!inner || inner === hit) break;
++        hit = inner;
++      }
++      // Only when the text is hit. Bombadil handles the button itself.
++      if (!hit || element.contains(hit) || !root.host.contains(hit)) continue;
++      const fingerprint = appFingerprint(element);
++      const text = root.host.textContent?.trim().slice(0, 80);
++      found.push({ fingerprint: { ...fingerprint, textContent: fingerprint.textContent?.trim() || text || null }, point });
++    }
++  };
++  visit(state.document);
++  return found;
++});
++const appSlottedClicks = appActions(() => appSlottedButtons.current.map((target) => ({ Click: target })));
++
++/** Visible dropdowns and date fields. Bombadil's defaults skip both. */
++const appChoiceFields = (document: Document): (HTMLSelectElement | HTMLInputElement)[] => {
++  const found: (HTMLSelectElement | HTMLInputElement)[] = [];
++  const visit = (root: Document | ShadowRoot) => {
++    for (const element of Array.from(root.querySelectorAll("*"))) {
++      if (element.shadowRoot) visit(element.shadowRoot);
++      if (!element.matches("select:not(:disabled), input[type=date]:not(:disabled):not([readonly])")) continue;
++      const box = element.getBoundingClientRect();
++      if (!box.width || !box.height) continue;
++      const hit = root.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
++      // Something else is on top of it, such as a dialog.
++      if (hit && (hit === element || element.parentElement?.contains(hit) || hit.contains(element))) found.push(element as HTMLSelectElement);
++    }
++  };
++  visit(document);
++  return found;
++};
++const appChoices = appExtract((state) => appChoiceFields(state.document).map((element) =>
++  element.localName === "select" ? Array.from((element as HTMLSelectElement).options).filter((o) => !o.disabled).map((o) => o.value).slice(0, 30)
++    : ["1900-01-01", "1985-06-15", "2000-02-29", "2099-12-31", ""],
++));
++const appChoose = appCustomAction("chooseOption", async (document, _window, index: number, value: string) => {
++  const element = appChoiceFields(document)[index];
++  if (!element) return;
++  element.focus();
++  // Through the native setter, so that frameworks notice the change.
++  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value")!.set!.call(element, value);
++  element.dispatchEvent(new Event("input", { bubbles: true }));
++  element.dispatchEvent(new Event("change", { bubbles: true }));
++  element.blur();
++});
++const appChoosing = appActions(() =>
++  appChoices.current.flatMap((values, index) => values.map((value) => appChoose(index, value))),
++);
++
+ // The wait keeps a run going on a page where nothing else is allowed.
+ export const appPageActions = appWeighted([
+   [20, appReturn],
+   [20, appAllowed],
+   [10, appTyping],
++  [6, appChoosing],
++  [6, appSlottedClicks],
+   [1, "Wait"],
+ ]);`;
+ }
+diff --git a/lib/specgen.ts b/lib/specgen.ts
+index 7637ddd..636de91 100644
+--- a/lib/specgen.ts
++++ b/lib/specgen.ts
+@@ -1,5 +1,5 @@
+ import type { Scope } from "./scope";
+-import type { PageFacts } from "./types";
++import type { FieldFact, PageFacts } from "./types";
+ 
+ export type GeneratedSpec = {
+   title: string;
+@@ -34,19 +34,34 @@ export function evidenceLine(facts: PageFacts): string {
+     .join(" ");
+ }
+ 
++function fieldLine(field: FieldFact): string {
++  return JSON.stringify(Object.fromEntries(Object.entries(field).filter(([, value]) =>
++    value !== "" && value !== null && value !== false && !(Array.isArray(value) && value.length === 0),
++  )));
++}
++
+ /** One line per field, for the prompt. Labels and names come from the page. */
+ export function fieldLines(facts: PageFacts): string {
+-  if (!facts.fields.length) return "";
+-  const lines = facts.fields.map((field) => JSON.stringify(
+-    Object.fromEntries(Object.entries(field).filter(([, value]) =>
+-      value !== "" && value !== null && value !== false && !(Array.isArray(value) && value.length === 0),
+-    )),
+-  ));
+-  return [
+-    "Fields on the page, one JSON object per line. form is the index of the form, -1 is outside a form:",
+-    ...lines,
+-    facts.submitTexts.length ? `Submit buttons: ${JSON.stringify(facts.submitTexts)}` : "",
+-  ].filter(Boolean).join("\n");
++  const lines: string[] = [];
++  if (facts.fields.length) {
++    lines.push(
++      "Fields on the page when it opens, one JSON object per line. form is the index of the form, -1 is outside a form:",
++      ...facts.fields.map(fieldLine),
++    );
++  }
++  if (facts.buttonTexts.length) lines.push(`Buttons: ${JSON.stringify(facts.buttonTexts)}`);
++  if (facts.submitTexts.length) lines.push(`Submit buttons: ${JSON.stringify(facts.submitTexts)}`);
++  for (const item of facts.revealed) {
++    const button = JSON.stringify(item.button);
++    if (item.leavesPage) {
++      lines.push(`Clicking ${button} goes to another page.`);
++      continue;
++    }
++    lines.push(`Clicking ${button} ${item.dialog ? `opens a dialog ${JSON.stringify(item.dialog)}` : "shows more"}. New fields:`);
++    lines.push(...item.fields.map(fieldLine));
++    if (item.buttons.length) lines.push(`New buttons: ${JSON.stringify(item.buttons)}`);
++  }
++  return lines.join("\n");
+ }
+ 
+ export function generateSpec(facts: PageFacts, scope: Scope): GeneratedSpec {
+diff --git a/lib/types.ts b/lib/types.ts
+index 32da29d..1cabd62 100644
+--- a/lib/types.ts
++++ b/lib/types.ts
+@@ -122,6 +122,17 @@ export type FieldFact = {
+   inShadowRoot: boolean;
+ };
+ 
++/** What appeared after the inspector clicked a button. */
++export type Revealed = {
++  button: string;
++  /** The button went to another page, so the app looked no further. */
++  leavesPage: boolean;
++  /** Heading or first text of a dialog that opened, or "". */
++  dialog: string;
++  fields: FieldFact[];
++  buttons: string[];
++};
++
+ export type PageFacts = {
+   url: string;
+   finalUrl: string;
+@@ -138,6 +149,7 @@ export type PageFacts = {
+   buttonTexts: string[];
+   fields: FieldFact[];
+   submitTexts: string[];
++  revealed: Revealed[];
+   inspectedVia: "chrome" | "fetch" | "none";
+   note: string;
+   blocked?: boolean;
+diff --git a/tests/llm-call.test.ts b/tests/llm-call.test.ts
+new file mode 100644
+index 0000000..b2c22f7
+--- /dev/null
++++ b/tests/llm-call.test.ts
+@@ -0,0 +1,101 @@
++import assert from "node:assert/strict";
++import http from "node:http";
++import test from "node:test";
++import { callModel } from "../lib/llm-call.ts";
++
++type Handler = (call: number, body: Record<string, unknown>, res: http.ServerResponse) => void;
++const limits = { idleMs: 300, totalMs: 5_000, retries: 2, backoffMs: 5 };
++const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
++
++async function ask(mode: string, handler: Handler): Promise<{ text?: string; error?: string; calls: number }> {
++  let calls = 0;
++  const server = http.createServer((req, res) => {
++    let raw = "";
++    req.on("data", (part) => (raw += part)).on("end", () => handler(++calls, JSON.parse(raw), res));
++  });
++  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
++  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
++  try {
++    return { text: await callModel({ mode, label: "Model", model: "m", apiKey: "k", baseUrl }, "s", "u", limits), calls };
++  } catch (error) {
++    return { error: (error as Error).message, calls };
++  } finally {
++    server.closeAllConnections();
++    server.close();
++  }
++}
++
++const sse = (res: http.ServerResponse, event: object) => res.write(`data: ${JSON.stringify(event)}\n\n`);
++const open = (res: http.ServerResponse) => res.writeHead(200, { "content-type": "text/event-stream" });
++const text = (value: string) => ({ type: "content_block_delta", delta: { type: "text_delta", text: value } });
++
++test("a slow answer is fine as long as something keeps arriving", async () => {
++  const result = await ask("anthropic", async (_call, body, res) => {
++    assert.equal(body.stream, true);
++    open(res);
++    for (let i = 0; i < 6; i += 1) {
++      sse(res, { type: "ping" });
++      await wait(100); // 600 ms in total, twice the idle limit
++    }
++    sse(res, { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "hmm" } });
++    const raw = Buffer.from(`data: ${JSON.stringify(text("é{}"))}\n\n`);
++    res.write(raw.subarray(0, raw.indexOf(0xc3) + 1)); // splits a character
++    await wait(20);
++    res.write(raw.subarray(raw.indexOf(0xc3) + 1));
++    res.end();
++  });
++  assert.deepEqual(result, { text: "é{}", calls: 1 });
++});
++
++test("silence and a cut-off answer are named as such", async () => {
++  assert.match((await ask("anthropic", (_c, _b, res) => void open(res).write(": hi\n"))).error ?? "", /sent nothing for/);
++  const cut = await ask("anthropic", (_c, _b, res) => {
++    open(res);
++    sse(res, text("{"));
++    sse(res, { type: "message_delta", delta: { stop_reason: "max_tokens" } });
++    res.end();
++  });
++  assert.match(cut.error ?? "", /output limit/);
++});
++
++test("an overloaded model is retried, also when the error is inside the stream", async () => {
++  const result = await ask("anthropic", (call, _b, res) => {
++    if (call === 1) return void res.writeHead(529).end("{}");
++    open(res);
++    sse(res, call === 2 ? { type: "error", error: { type: "overloaded_error" } } : text("ok"));
++    res.end();
++  });
++  assert.deepEqual(result, { text: "ok", calls: 3 });
++  const busy = await ask("anthropic", (_c, _b, res) => void res.writeHead(529).end("{}"));
++  assert.match(busy.error ?? "", /overloaded right now/);
++  assert.equal(busy.calls, 3);
++});
++
++test("a wrong key is not retried, and a lower token limit is", async () => {
++  const key = await ask("anthropic", (_c, _b, res) => void res.writeHead(401).end("{}"));
++  assert.match(key.error ?? "", /API key/);
++  assert.equal(key.calls, 1);
++  const old = await ask("anthropic", (_c, body, res) => {
++    if (Number(body.max_tokens) > 8000) {
++      return void res.writeHead(400).end(JSON.stringify({ error: { message: "max_tokens: too large" } }));
++    }
++    res.setHeader("content-type", "application/json");
++    res.end(JSON.stringify({ content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "ok" }] }));
++  });
++  assert.equal(old.text, "ok");
++});
++
++test("chat endpoints work with and without streaming", async () => {
++  const streamed = await ask("compatible", (_c, _b, res) => {
++    open(res);
++    sse(res, { choices: [{ delta: { content: "a" } }] });
++    sse(res, { choices: [{ delta: { content: "b" }, finish_reason: "stop" }] });
++    res.end("data: [DONE]\n\n");
++  });
++  assert.equal(streamed.text, "ab");
++  const whole = await ask("openai", (_c, _b, res) => {
++    res.setHeader("content-type", "application/json");
++    res.end(JSON.stringify({ choices: [{ message: { content: "c" } }] }));
++  });
++  assert.equal(whole.text, "c");
++});
+diff --git a/tests/specgen.test.ts b/tests/specgen.test.ts
+index b2380f9..ec42892 100644
+--- a/tests/specgen.test.ts
++++ b/tests/specgen.test.ts
+@@ -21,6 +21,7 @@ function facts(overrides: Partial<PageFacts> = {}): PageFacts {
+     buttonTexts: [],
+     fields: [],
+     submitTexts: [],
++    revealed: [],
+     inspectedVia: "chrome",
+     note: "",
+     ...overrides,
+@@ -64,3 +65,19 @@ test("page-only specs pin the page and its fields, whatever the site links to",
+   assert.match(composeSpec(spec.code, page, allow), /appPageActions/);
+   assert.match(fieldLines(input), /"label":"City".*"required":true/);
+ });
++
++test("the evidence says which button shows which fields", () => {
++  const lines = fieldLines(facts({
++    buttonTexts: ["More"],
++    revealed: [
++      { button: "More", leavesPage: false, dialog: "Details", buttons: ["Close"], fields: [{
++        form: 0, type: "select", label: "Size", name: "size", selector: 'select[name="size"]', placeholder: "",
++        required: false, maxLength: null, pattern: "", options: ["S", "M"], visible: true, inShadowRoot: false,
++      }] },
++      { button: "Go away", leavesPage: true, dialog: "", buttons: [], fields: [] },
++    ],
++  }));
++  assert.match(lines, /Clicking "More" opens a dialog "Details"/);
++  assert.match(lines, /"options":\["S","M"\]/);
++  assert.match(lines, /Clicking "Go away" goes to another page/);
++});
+-- 
+2.43.0
+

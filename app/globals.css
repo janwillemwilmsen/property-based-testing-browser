@@ -468,6 +468,11 @@ textarea { resize: vertical; }
 
 .violation img { width: 180px; height: 112px; object-fit: cover; }
 
+.checks { width: 100%; border-collapse: collapse; margin: 12px 0; }
+.checks th, .checks td { padding: 6px 12px 6px 0; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(0, 0, 0, 0.1); }
+.checks code { overflow-wrap: anywhere; }
+.checks .failed td:last-child { color: #a3331f; font-weight: 600; }
+.checks .untested td:last-child { color: #8a5a00; font-weight: 600; }
 .violation h3 { margin: 0 0 4px; font-size: 16px; }
 
 .kicker { margin: 0; color: var(--muted); font-size: 13px; letter-spacing: 0.04em; text-transform: uppercase; }
