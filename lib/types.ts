@@ -1,3 +1,4 @@
+import type { Plan } from "./intake";
 export type LlmMode = "anthropic" | "openai" | "compatible" | "stub";
 
 export type UserAgentMode = "chrome" | "bombadil" | "custom";
@@ -57,6 +58,16 @@ export type ChatMessage = {
   createdAt: string;
 };
 
+/** A question about a run, or the answer to it. */
+export type RunMessage = {
+  id: string;
+  runId: string;
+  role: "user" | "assistant";
+  content: string;
+  proposal: { label: string; request: string } | null;
+  createdAt: string;
+};
+
 export type TraceState = {
   index: number;
   url: string;
@@ -81,6 +92,30 @@ export type CheckResult = {
 export type SkippedControl = { text: string; why: string };
 
 export type RunResults = { checks: CheckResult[]; skipped: SkippedControl[] };
+
+/** One failed check, told to a person. */
+export type Finding = {
+  check: string;
+  title: string;
+  what: string;
+  expected: string;
+  why: string;
+  /** How to see it by hand. */
+  tryIt: string[];
+  /** page: probably a problem on the page. check: the check is probably wrong. */
+  verdict: "page" | "check" | "unsure";
+  reason: string;
+};
+
+export type Report = {
+  headline: string;
+  findings: Finding[];
+  /** Title and, for what was not tested, the reason, by check name. */
+  others: { check: string; title: string; note: string }[];
+  /** model: written by the model. app: put together from the data alone. */
+  source: "model" | "app";
+  note: string;
+};
 
 export type Run = {
   id: string;
@@ -111,6 +146,7 @@ export type Run = {
   states: TraceState[];
   /** null for runs from before this existed. */
   results: RunResults | null;
+  report: Report | null;
   hasFrame?: boolean;
 };
 
@@ -150,6 +186,8 @@ export type Revealed = {
   dialog: string;
   fields: FieldFact[];
   buttons: string[];
+  /** Those of the new buttons that submit a form. */
+  submits?: string[];
 };
 
 export type PageFacts = {
@@ -180,6 +218,8 @@ export type ProjectDetail = {
   scripts: Script[];
   messages: ChatMessage[];
   runs: Run[];
+  /** A request that waits for answers. */
+  plan: Plan | null;
 };
 
 export type Health = {

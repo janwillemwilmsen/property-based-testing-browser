@@ -4,7 +4,7 @@ import test from "node:test";
 import { callModel } from "../lib/llm-call.ts";
 
 type Handler = (call: number, body: Record<string, unknown>, res: http.ServerResponse) => void;
-const limits = { idleMs: 300, totalMs: 5_000, retries: 2, backoffMs: 5 };
+const limits = { idleMs: 1_000, totalMs: 5_000, retries: 2, backoffMs: 5 };
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function ask(mode: string, handler: Handler): Promise<{ text?: string; error?: string; calls: number }> {
@@ -33,9 +33,9 @@ test("a slow answer is fine as long as something keeps arriving", async () => {
   const result = await ask("anthropic", async (_call, body, res) => {
     assert.equal(body.stream, true);
     open(res);
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       sse(res, { type: "ping" });
-      await wait(100); // 600 ms in total, twice the idle limit
+      await wait(250); // 2 s in total, twice the idle limit, with room for a busy machine
     }
     sse(res, { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "hmm" } });
     const raw = Buffer.from(`data: ${JSON.stringify(text("é{}"))}\n\n`);

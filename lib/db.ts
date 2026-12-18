@@ -3,10 +3,14 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { headlessFromStored, type UserAgentMode } from "./access";
 import { allowPatterns, type Scope } from "./scope";
+import type { Plan, PlanAnswers, PlanStatus } from "./intake";
 import { emptySettings, type LlmSettings } from "./llm";
 import type {
+  Report,
+  RunMessage,
   RunResults,
   ChatMessage,
+  PageFacts,
   Project,
   Run,
   Script,
@@ -80,6 +84,24 @@ CREATE TABLE IF NOT EXISTS skill_toggles (
   skill_id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  plan_json TEXT NOT NULL,
+  facts_json TEXT NOT NULL,
+  answers_json TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_messages (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  proposal_json TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS violations (
   id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -130,6 +152,7 @@ function database(): Database.Database {
     ensureColumn(db, "targets", "allow_submit", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(db, "targets", "final_url", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "runs", "results_json", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, "runs", "report_json", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(db, "runs", "headers_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "cookies_json", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn(db, "runs", "headless", "INTEGER NOT NULL DEFAULT 1");
@@ -225,6 +248,12 @@ function mapRun(row: Record<string, unknown>): Run {
   } catch {
     states = [];
   }
+  let report: Report | null = null;
+  try {
+    if (row.report_json) report = JSON.parse(String(row.report_json)) as Report;
+  } catch {
+    report = null;
+  }
   let results: RunResults | null = null;
   try {
     if (row.results_json) results = JSON.parse(String(row.results_json)) as RunResults;
@@ -259,6 +288,7 @@ function mapRun(row: Record<string, unknown>): Run {
     createdAt: String(row.created_at),
     states,
     results,
+    report,
   };
 }
 
@@ -608,6 +638,7 @@ const RUN_PATCH = new Set([
   "state_count",
   "states_json",
   "results_json",
+  "report_json",
   "live_url",
   "finished_at",
 ]);
@@ -691,4 +722,60 @@ export function listViolations(runId: string): Violation[] {
     .prepare(`SELECT * FROM violations WHERE run_id = ? ORDER BY state_index ASC`)
     .all(runId) as Record<string, unknown>[];
   return rows.map(mapViolation);
+}
+
+export function listRunMessages(runId: string): RunMessage[] {
+  const rows = database().prepare(`SELECT * FROM run_messages WHERE run_id = ? ORDER BY rowid`).all(runId) as Record<string, unknown>[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    runId: String(row.run_id),
+    role: row.role as RunMessage["role"],
+    content: String(row.content),
+    proposal: row.proposal_json ? (JSON.parse(String(row.proposal_json)) as RunMessage["proposal"]) : null,
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function addRunMessage(input: Pick<RunMessage, "runId" | "role" | "content"> & { proposal?: RunMessage["proposal"] }): void {
+  database()
+    .prepare(`INSERT INTO run_messages (id, run_id, role, content, proposal_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(uid(), input.runId, input.role, input.content, input.proposal ? JSON.stringify(input.proposal) : "", new Date().toISOString());
+}
+
+type PlanContent = Omit<Plan, "id" | "status" | "answers" | "createdAt">;
+
+function mapPlan(row: Record<string, unknown>): Plan {
+  return {
+    ...(JSON.parse(String(row.plan_json)) as PlanContent),
+    id: String(row.id),
+    status: row.status as PlanStatus,
+    answers: row.answers_json ? (JSON.parse(String(row.answers_json)) as PlanAnswers) : null,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function createPlan(content: PlanContent, facts: PageFacts): Plan {
+  const id = uid();
+  database()
+    .prepare(`INSERT INTO plans (id, project_id, target_id, status, plan_json, facts_json, created_at) VALUES (?, ?, ?, 'open', ?, ?, ?)`)
+    .run(id, content.projectId, content.targetId, JSON.stringify(content), JSON.stringify(facts), new Date().toISOString());
+  return getPlan(id)!.plan;
+}
+
+/** A plan with what the inspection found when it was made. */
+export function getPlan(id: string): { plan: Plan; facts: PageFacts } | null {
+  const row = database().prepare(`SELECT * FROM plans WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+  return row ? { plan: mapPlan(row), facts: JSON.parse(String(row.facts_json)) as PageFacts } : null;
+}
+
+export function openPlan(projectId: string): Plan | null {
+  const row = database()
+    .prepare(`SELECT * FROM plans WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1`)
+    .get(projectId) as Record<string, unknown> | undefined;
+  return row ? mapPlan(row) : null;
+}
+
+export function updatePlan(id: string, patch: { status?: PlanStatus; answers?: PlanAnswers }): void {
+  if (patch.status) database().prepare(`UPDATE plans SET status = ? WHERE id = ?`).run(patch.status, id);
+  if (patch.answers) database().prepare(`UPDATE plans SET answers_json = ? WHERE id = ?`).run(JSON.stringify(patch.answers), id);
 }

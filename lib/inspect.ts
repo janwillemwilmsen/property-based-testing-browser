@@ -201,7 +201,7 @@ export async function openPage(page: CdpPage, url: string): Promise<void> {
   await settle(page);
 }
 
-type PageState = { place: string; dialogs: string[]; fields: FieldFact[]; buttons: string[] };
+type PageState = { place: string; dialogs: string[]; fields: FieldFact[]; buttons: string[]; submits: string[] };
 
 /**
  * Clicks a few buttons, one at a time, to see the fields that they show: a
@@ -209,7 +209,7 @@ type PageState = { place: string; dialogs: string[]; fields: FieldFact[]; button
  * buttons that sound like they buy, send, delete or sign out, and it fills in
  * nothing. The page is loaded again after every click that changed it.
  */
-async function revealHidden(page: CdpPage, facts: PageFacts): Promise<Revealed[]> {
+async function revealHidden(page: CdpPage, facts: PageFacts, leave: LeaveAlone): Promise<Revealed[]> {
   const found: Revealed[] = [];
   const deadline = Date.now() + 60_000;
   const key = (field: FieldFact) => `${field.type}|${field.selector}|${field.label}`;
@@ -220,7 +220,7 @@ async function revealHidden(page: CdpPage, facts: PageFacts): Promise<Revealed[]
     await settle(page, 3_000);
     const start = await evaluate<PageState>(page, pageStateExpression);
     const names = (await evaluate<string[]>(page, REVEAL_CANDIDATES)) ?? [];
-    for (const name of names) {
+    for (const name of names.filter((item) => !leave(item))) {
       if (Date.now() > deadline) break;
       const before = await evaluate<PageState>(page, pageStateExpression);
       if (!before || !start) break;
@@ -257,7 +257,7 @@ async function revealHidden(page: CdpPage, facts: PageFacts): Promise<Revealed[]
       if (leavesPage) found.push({ button: name, leavesPage, dialog: "", fields: [], buttons: [] });
       else if (fields.length || dialog) {
         const buttons = after.buttons.filter((button) => !usual.some((state) => state.buttons.includes(button))).slice(0, 8);
-        found.push({ button: name, leavesPage, dialog, fields, buttons });
+        found.push({ button: name, leavesPage, dialog, fields, buttons, submits: buttons.filter((button) => after.submits.includes(button)) });
       }
       if (leavesPage || fields.length || dialog) await openPage(page, facts.finalUrl);
     }
@@ -306,7 +306,7 @@ export async function withPage<T>(url: string, access: AccessSettings, use: (pag
   }
 }
 
-async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDecision): Promise<PageFacts> {
+async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDecision, leave: LeaveAlone): Promise<PageFacts> {
   return withPage(url, access, async (page) => {
     await openPage(page, url);
     const evaluated = (await page.send("Runtime.evaluate", {
@@ -338,20 +338,23 @@ async function inspectWithChrome(url: string, access: AccessSettings, ua: UaDeci
       note: "",
     };
     applyBlock(facts, {}, access, ua);
-    if (!facts.blocked) facts.revealed = await revealHidden(page, facts);
+    if (!facts.blocked) facts.revealed = await revealHidden(page, facts, leave);
     return facts;
   });
 }
 
 const emptyAccess: AccessSettings = { headers: [], cookies: [], headless: true, userAgentMode: "chrome", userAgent: "" };
 
-export async function inspectUrl(url: string, access: AccessSettings = emptyAccess): Promise<PageFacts> {
+/** Whether the person does not want a button to be clicked. */
+type LeaveAlone = (button: string) => boolean;
+
+export async function inspectUrl(url: string, access: AccessSettings = emptyAccess, leave: LeaveAlone = () => false): Promise<PageFacts> {
   const ua = userAgentFor(access);
   if (hasActiveRun()) {
     return inspectWithFetch(url, "Chrome was busy with a run, so this pass used a plain HTTP fetch.", access, ua);
   }
   try {
-    return await inspectWithChrome(url, access, ua);
+    return await inspectWithChrome(url, access, ua, leave);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "Chrome inspection failed";
     try {

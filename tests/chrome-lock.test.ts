@@ -12,7 +12,8 @@ import {
 } from "../lib/chrome-launch.ts";
 import { clearStaleXvfbLock } from "../lib/display.ts";
 
-test("a SingletonLock for another-host-123 is stale and Chrome still launches", async () => {
+// Linux-only: needs Chrome, POSIX symlink locks and pkill, as in the Docker image.
+test("a SingletonLock for another-host-123 is stale and Chrome still launches", { skip: process.platform !== "linux" && "runs in the Linux container" }, async () => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "bench-lock-"));
   const previousProfile = process.env.BENCH_CHROME_PROFILE;
   const previousPort = process.env.CHROME_DEBUG_PORT;

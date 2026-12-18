@@ -4,7 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Header from "@/components/Header";
-import type { CheckResult, Run, SkippedControl, TraceState, Violation } from "@/lib/types";
+import RunChat from "@/components/RunChat";
+import RunResults from "@/components/RunResults";
+import StepViewer from "@/components/StepViewer";
+import type { Report, Run, TraceState, Violation } from "@/lib/types";
 
 type Payload = { run: Run; violations: Violation[] };
 
@@ -21,50 +24,6 @@ function sample(states: TraceState[]): TraceState[] {
   return [...picked.values()].sort((a, b) => a.index - b.index).slice(0, 16);
 }
 
-const ORDER: CheckResult["status"][] = ["failed", "untested", "unmeasured", "passed"];
-
-function verdict(check: CheckResult): string {
-  const steps = (count: number) => (count === 1 ? "1 step" : `${count} steps`);
-  if (check.status === "failed") {
-    return `Failed, first at state ${check.firstState}${check.failures > 1 ? ` (reported ${check.failures} times)` : ""}`;
-  }
-  if (check.status === "untested") return "Never tested: its situation did not come up in this run";
-  if (check.status === "unmeasured") return "Did not fail. The script does not say when this check applies, so it may never have been tested";
-  return `Passed, tested in ${steps(check.tested ?? 0)}${check.situations ? ` with ${check.situations} different ${check.situations === 1 ? "value" : "values"}` : ""}`;
-}
-
-function Checks({ checks }: { checks: CheckResult[] }) {
-  const sorted = [...checks].sort((a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status));
-  return (
-    <table className="checks">
-      <thead><tr><th>Check</th><th>Result</th></tr></thead>
-      <tbody>
-        {sorted.map((check) => (
-          <tr key={check.name} className={check.status}>
-            <td><code>{check.name}</code></td>
-            <td>{verdict(check)}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-function Skipped({ items }: { items: SkippedControl[] }) {
-  const reasons = [...new Set(items.map((item) => item.why))];
-  return (
-    <div>
-      <h3>Not clicked because of the settings</h3>
-      {reasons.map((why) => (
-        <p key={why}>
-          <strong>{why}:</strong>{" "}
-          {items.filter((item) => item.why === why).map((item) => item.text).join(", ")}
-        </p>
-      ))}
-    </div>
-  );
-}
-
 export default function RunView({ projectId, runId }: { projectId: string; runId: string }) {
   const router = useRouter();
   const [payload, setPayload] = useState<Payload | null>(null);
@@ -73,6 +32,11 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
   const [busy, setBusy] = useState(false);
   const [inspectBusy, setInspectBusy] = useState(false);
   const [viewerSrc, setViewerSrc] = useState("");
+  const [report, setReport] = useState<Report | null>(null);
+  const [writing, setWriting] = useState(false);
+  const [reportError, setReportError] = useState("");
+  const [step, setStep] = useState<number | null>(null);
+  const [hasModel, setHasModel] = useState<boolean | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
@@ -103,6 +67,33 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
     const node = logRef.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [payload?.run.log]);
+
+  async function explainResults(again = false) {
+    setWriting(true);
+    setReportError("");
+    const response = await fetch(`/api/runs/${runId}/report`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ again }),
+    }).catch(() => null);
+    const body = await response?.json().catch(() => null);
+    setWriting(false);
+    if (!response?.ok) setReportError(body?.error ?? "Could not write the report");
+    else setReport(body.report);
+  }
+
+  const ended = payload ? payload.run.status !== "running" && payload.run.status !== "queued" : false;
+  useEffect(() => {
+    if (ended) void explainResults();
+    // Once, when the run has ended. The server keeps the report.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ended, runId]);
+
+  useEffect(() => {
+    void fetch("/api/health")
+      .then((response) => response.json())
+      .then((health: { llm?: string }) => setHasModel(health.llm !== "stub"), () => setHasModel(true));
+  }, []);
 
   async function reproduce() {
     setBusy(true);
@@ -140,19 +131,6 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
       return;
     }
     setViewerSrc(viewerUrl(body.port));
-  }
-
-  const [explanation, setExplanation] = useState("");
-
-  async function explain() {
-    setError("");
-    const response = await fetch(`/api/runs/${runId}/explain`, { method: "POST" });
-    const body = await response.json();
-    if (!response.ok) {
-      setError(body.error ?? "Could not explain the run");
-      return;
-    }
-    setExplanation(body.content ?? "");
   }
 
   async function closeInspect() {
@@ -198,9 +176,6 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
                 {busy ? "Starting…" : "Reproduce"}
               </button>
             ) : null}
-            {run && !running ? (
-              <button className="btn" type="button" onClick={() => void explain()}>Explain</button>
-            ) : null}
             {run && !running && run.tracePath ? (
               viewerSrc ? (
                 <button className="btn" type="button" onClick={() => void closeInspect()}>Stop Inspect</button>
@@ -213,7 +188,6 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
           </div>
         </div>
         {error ? <p className="alert">{error}</p> : null}
-        {explanation ? <pre className="preview">{explanation}</pre> : null}
         <div className="run-grid">
           <section className="viewport">
             <div className="chrome-bar">
@@ -244,34 +218,16 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
         </div>
         {run && !running ? (
           <section className="results">
-            <div className="card">
-              <h2>Results</h2>
-              <p>
-                {run.summary || "No summary."}
-              </p>
-              {run.results?.checks.length ? <Checks checks={run.results.checks} /> : null}
-              {run.results?.skipped.length ? <Skipped items={run.results.skipped} /> : null}
-              {payload?.violations.length ? <h3>First state of each failed check</h3> : null}
-              <div className="stack">
-                {payload?.violations.map((violation) => (
-                  <article className="violation" key={violation.id}>
-                    {violation.screenshot ? (
-                      <img
-                        src={`/api/runs/${runId}/shots/${violation.screenshot}`}
-                        alt=""
-                      />
-                    ) : (
-                      <div />
-                    )}
-                    <div>
-                      <h3>{violation.propertySlug}</h3>
-                      <p className="meta">State {violation.stateIndex}{violation.url ? ` · ${violation.url}` : ""}</p>
-                      <p>{violation.message}</p>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </div>
+            <RunResults
+              run={run}
+              violations={payload?.violations ?? []}
+              report={report}
+              writing={writing}
+              error={reportError}
+              onStep={setStep}
+              onAgain={() => void explainResults(true)}
+            />
+            {hasModel !== null ? <RunChat projectId={projectId} runId={runId} hasModel={hasModel} onStep={setStep} /> : null}
             {viewerSrc ? (
               <div className="card stack">
                 <h2>Bombadil Inspect</h2>
@@ -287,13 +243,12 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
             {run.states.length ? (
               <div className="card">
                 <h2>Steps</h2>
-                <p className="meta">{run.stateCount} states in the trace. Bombadil Inspect shows the before and after of each one.</p>
-                <ol className="steps">
-                  {run.states.slice(0, 80).map((state) => (
+                <p className="meta">{run.stateCount > 300 ? `The first 300 of ${run.stateCount} steps.` : `${run.stateCount} steps.`} Click a number to see the page after that step.</p>
+                <ol className="run-steps">
+                  {run.states.slice(0, 300).map((state) => (
                     <li key={state.index}>
-                      <span>{state.index}</span>
-                      <span>{state.action || "—"}</span>
-                      <span>{state.url || ""}{state.violations.length ? ` · ${state.violations.length} violation` : ""}</span>
+                      <button type="button" className="step-link" onClick={() => setStep(state.index)}>{state.index}</button>
+                      <span>{state.action || "—"}{state.violations.length ? ` · failed: ${state.violations.map((item) => item.property).join(", ")}` : ""}</span>
                     </li>
                   ))}
                 </ol>
@@ -301,18 +256,19 @@ export default function RunView({ projectId, runId }: { projectId: string; runId
             ) : null}
             {shots.length ? (
               <div className="card">
-                <h2>States</h2>
+                <h2>Screenshots</h2>
                 <div className="shot-strip">
                   {shots.map((state) => (
-                    <a key={state.index} href={`/api/runs/${runId}/shots/${state.screenshot}`} title={state.url || `State ${state.index}`}>
-                      <img src={`/api/runs/${runId}/shots/${state.screenshot}`} alt={`State ${state.index}`} />
-                    </a>
+                    <button key={state.index} type="button" onClick={() => setStep(state.index)} title={state.action || `Step ${state.index}`}>
+                      <img src={`/api/runs/${runId}/shots/${state.screenshot}`} alt={`The page at step ${state.index}`} />
+                    </button>
                   ))}
                 </div>
               </div>
             ) : null}
           </section>
         ) : null}
+        {step !== null ? <StepViewer runId={runId} step={step} onStep={setStep} onClose={() => setStep(null)} /> : null}
       </main>
     </div>
   );

@@ -63,13 +63,19 @@ export function hasOwnClicks(code: string): boolean {
 }
 
 /** A reason to refuse a spec that a model wrote, or null. */
-export function modelSpecProblem(code: string, scope: Scope): string | null {
+export function modelSpecProblem(code: string, scope: Scope, old = ""): string | null {
+  const before = old ? specProblems(old, scope) : [];
+  return specProblems(code, scope).find((problem) => !before.includes(problem)) ?? null;
+}
+
+function specProblems(code: string, scope: Scope): string[] {
   const source = withoutComments(stripDefaults(code));
-  if (hasOwnClicks(code)) return "It defines its own clicks. The app adds the clicks itself";
-  if (/\bregisterCustomAction\b/.test(source)) return "It registers a custom action, which could leave the page or submit a form";
-  if (!scope.allowSubmit && /\bcode\s*:\s*13\b/.test(source)) return "It presses Enter, which can submit a form";
-  if (scope.pageOnly && /["'](?:Back|Forward)["']/.test(source)) return "It goes back or forward, which leaves the page";
-  return null;
+  return [
+    hasOwnClicks(code) && "It defines its own clicks. The app adds the clicks itself",
+    /\bregisterCustomAction\b/.test(source) && "It registers a custom action, which could leave the page or submit a form",
+    !scope.allowSubmit && /\bcode\s*:\s*13\b/.test(source) && "It presses Enter, which can submit a form",
+    scope.pageOnly && /["'](?:Back|Forward)["']/.test(source) && "It goes back or forward, which leaves the page",
+  ].filter((problem) => problem !== false);
 }
 
 /**
@@ -384,8 +390,32 @@ const appSkipped = appExtract((state) => {
   }
   return Array.from(found.values());
 });
+/** The name of the field with the focus, and visible messages, for the report. */
+const appActive = appExtract((state) => {
+  let element: Element | null = state.document.activeElement;
+  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+  if (!element || element === state.document.body) return "";
+  const label = (element as HTMLInputElement).labels?.[0]?.textContent || element.getAttribute("aria-label") || element.textContent;
+  return (label || element.getAttribute("placeholder") || element.getAttribute("name") || element.id || "").replace(/[\\s\\u200b]+/g, " ").trim().slice(0, 60);
+});
+const appMessages = appExtract((state) => {
+  const roots = appFocusRoots(state.document);
+  const found = new Set<string>();
+  const looksLikeMessage = "[role=alert], [role=status], [aria-live]:not([aria-live=off]), [class*=error i], [class*=invalid i], [class*=message i], [class*=warning i]";
+  for (const element of appAll(state.document, "*")) {
+    if (found.size >= 6) break;
+    if (element.matches("input, select, textarea, form, body, script, style")) continue;
+    if (!element.matches(looksLikeMessage) && !/-(message|error|alert)$/.test(element.localName)) continue;
+    const text = ((element as HTMLElement).innerText ?? "").replace(/[\\s\\u200b]+/g, " ").trim();
+    if (text.length < 3 || text.length > 200 || !element.getClientRects().length || !appInFocus(state.document, element, roots)) continue;
+    found.add(text);
+  }
+  return Array.from(found);
+});
 // An extractor is only recorded when something reads it.
-export const appSkippedIsRecorded_tested = appAlways(() => appSkipped.current.length >= 0);
+export const appStateIsRecorded_tested = appAlways(
+  () => appSkipped.current.length >= 0 && appActive.current.length >= 0 && appMessages.current.length >= 0,
+);
 
 const appAllowed = appDefaults.filter((action) => {
   if (appIsAction(action, "Click") || appIsAction(action, "DoubleClick")) {

@@ -4,7 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Header from "@/components/Header";
+import IntakeDialog from "@/components/IntakeDialog";
+import type { Plan, PlanAnswers } from "@/lib/intake";
 import type { Project, ProjectDetail, Script, UserAgentMode } from "@/lib/types";
+import { aboutCheck } from "@/lib/about";
 import { checkNames } from "@/lib/results";
 
 function shortTime(iso: string): string {
@@ -21,6 +24,8 @@ export default function Workspace({ projectId }: { projectId: string }) {
   const [waited, setWaited] = useState(0);
   const [doing, setDoing] = useState("");
   const [thorough, setThorough] = useState(true);
+  const [questions, setQuestions] = useState(true);
+  const [hidden, setHidden] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [code, setCode] = useState("");
@@ -89,6 +94,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
       } else if (seen) {
         seen = false;
         setBusy(false);
+        setSelectedId(null);
         void load();
       }
     }
@@ -182,28 +188,57 @@ export default function Workspace({ projectId }: { projectId: string }) {
     await load();
   }
 
-  async function send(event?: React.FormEvent) {
-    event?.preventDefault();
-    if (!message.trim() || busy) return;
+  /** Sends something that the agent works on for a while. Returns null after a problem. */
+  async function ask(path: string, body: object) {
     setBusy(true);
     setDoing("Inspecting the page.");
     setWaited(0);
     setError("");
-    const text = message;
-    setMessage("");
-    const response = await fetch(`/api/projects/${projectId}/chat`, {
+    const response = await fetch(`/api/projects/${projectId}/${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ message: text, targetId, thorough }),
-    });
-    const body = await response.json();
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    const answer = await response?.json().catch(() => null);
     setBusy(false);
-    if (!response.ok) {
-      setMessage(text);
-      setError(body.error ?? "The agent could not answer");
-      return;
+    if (response?.ok) return answer;
+    setError(answer?.error ?? "The agent could not answer");
+    return null;
+  }
+
+  async function send(event?: React.FormEvent, details = false) {
+    event?.preventDefault();
+    if (!message.trim() || busy) return;
+    const text = message;
+    setMessage("");
+    if (questions || details) {
+      const planned = (await ask("plans", { message: text, targetId, always: details })) as { plan: Plan | null } | null;
+      if (!planned) return setMessage(text);
+      if (planned.plan) {
+        if (planned.plan.asks) {
+          setHidden("");
+          return load();
+        }
+        // Nothing to ask, so go on at once.
+        return start(planned.plan, null);
+      }
     }
-    await load(body.script?.id);
+    const result = await ask("chat", { message: text, targetId, thorough });
+    if (!result) return setMessage(text);
+    await load(result.script?.id);
+  }
+
+  async function start(plan: Plan, answers: PlanAnswers | null) {
+    setHidden(plan.id);
+    const result = await ask(`plans/${plan.id}`, { thorough, answers: answers ?? { avoid: plan.suggestedAvoid, allowSubmit: plan.allowSubmit } });
+    await load(result?.script?.id);
+  }
+
+  async function discard(plan: Plan) {
+    setHidden(plan.id);
+    await fetch(`/api/projects/${projectId}/plans/${plan.id}`, { method: "DELETE" });
+    setMessage((old) => old || plan.message);
+    await load();
   }
 
   async function save() {
@@ -303,6 +338,16 @@ export default function Workspace({ projectId }: { projectId: string }) {
           </>
         }
       />
+      {data.plan && !busy && hidden !== data.plan.id ? (
+        <IntakeDialog
+          key={data.plan.id}
+          plan={data.plan}
+          thorough={thorough}
+          onStart={(answers) => void start(data.plan!, answers)}
+          onHide={() => setHidden(data.plan!.id)}
+          onDiscard={() => void discard(data.plan!)}
+        />
+      ) : null}
       <div className="workspace">
         <aside className="col">
           <h2>URLs</h2>
@@ -441,7 +486,7 @@ export default function Workspace({ projectId }: { projectId: string }) {
                       <p className="meta">{script.intent}</p>
                       <div className="chips">
                         {checkNames(script.code).map((name) => (
-                          <span className="chip" key={name}>{name}</span>
+                          <span className="chip" key={name} title={aboutCheck(script.code, name).expected || name}>{aboutCheck(script.code, name).title}</span>
                         ))}
                       </div>
                       <pre className="preview">{script.code}</pre>
@@ -453,6 +498,15 @@ export default function Workspace({ projectId }: { projectId: string }) {
             {busy ? <p className="meta">{`${doing || "Working."} (${Math.floor(waited / 60)}:${String(waited % 60).padStart(2, "0")})`}</p> : null}
           </div>
           <form className="composer" onSubmit={(event) => void send(event)}>
+            {data.plan && !busy && hidden === data.plan.id ? (
+              <div className="waiting-plan">
+                <p>The questions about “{data.plan.message.slice(0, 80)}{data.plan.message.length > 80 ? "…" : ""}” are still open.</p>
+                <div className="row">
+                  <button className="btn copper" type="button" onClick={() => setHidden("")}>Answer them</button>
+                  <button className="btn" type="button" onClick={() => void discard(data.plan!)}>Discard request</button>
+                </div>
+              </div>
+            ) : null}
             {error ? <p className="alert">{error}</p> : null}
             <textarea
               value={message}
@@ -470,8 +524,17 @@ export default function Workspace({ projectId }: { projectId: string }) {
                 {busy ? "Working…" : "Send"}
               </button>
               {busy ? <button className="btn danger" type="button" onClick={() => void stop()}>Stop</button> : null}
+              {busy ? null : (
+                <button className="btn" type="button" disabled={!message.trim()} onClick={() => void send(undefined, true)} title="Say what not to test, and give error messages, IDs or values">
+                  Add details
+                </button>
+              )}
               <span className="hint">Ctrl+Enter to send</span>
             </div>
+            <label className="check">
+              <input type="checkbox" checked={questions} disabled={busy} onChange={(event) => setQuestions(event.target.checked)} />
+              Ask me first if something is unclear
+            </label>
             <label className="check">
               <input type="checkbox" checked={thorough} disabled={busy} onChange={(event) => setThorough(event.target.checked)} />
               Explore the page first and try the script

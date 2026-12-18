@@ -1,18 +1,21 @@
-import { addMessage, createScript, updateScript, createTarget, getProject, getRun, listSkillToggles, listTargets, listViolations, readLlmSettings, recentMessages, updateTarget } from "./db";
+import { addMessage, createScript, updateScript, createTarget, getProject, getPlan, getRun, getScript, listSkillToggles, listTargets, listViolations, readLlmSettings, recentMessages, updatePlan, updateTarget } from "./db";
+import { parseAbout, readAbout, writeAbout, type About } from "./about";
 import { explore } from "./explore";
 import { inspectUrl } from "./inspect";
+import { composeRequest, forbidden, parseAnswers } from "./intake";
 import { resolveLlm, type LlmMode } from "./llm";
 import { callModel, LIMITS } from "./llm-call";
 import { beginJob } from "./progress";
 import { systemPrompt } from "./prompt";
 import { checkNames } from "./results";
+import { reportPrompt } from "./report";
 import { needsReview, parseVerdicts, removedChecks, reviewPrompt, trialReport, type Trial, type Verdict } from "./review";
-import { hasActiveRun } from "./runner";
+import { hasActiveRun, readSteps } from "./runner";
 import { describeScope, modelSpecProblem, readAvoid, readFocus, writeAvoid, writeFocus } from "./scope";
-import { draftSkillPrompt, investigateSkillPrompt } from "./skills";
+import { draftSkillPrompt } from "./skills";
 import { evidenceLine, fieldLines, focusFor, generateSpec, unknownFocus } from "./specgen";
 import { startTest, waitForRun } from "./start";
-import type { Project, Script, Target } from "./types";
+import type { PageFacts, Project, Script, Target } from "./types";
 import { normalizeTarget } from "./urls";
 import { validateSpec } from "./validate";
 
@@ -24,7 +27,7 @@ export function llmMode(): LlmMode {
   return currentLlm().mode;
 }
 
-function wantsDraft(message: string, hasUrl: boolean): boolean {
+export function wantsDraft(message: string, hasUrl: boolean): boolean {
   if (hasUrl) return true;
   return /\b(propos|propert|test|inspect|look|check|spec|draft|explor|invariant|page|site|url|bombadil|hegel|run)\b/i.test(
     message,
@@ -36,12 +39,27 @@ function urlIn(message: string): string | null {
   return match ? match[0].replace(/[.,;]+$/, "") : null;
 }
 
-type Draft = { reply: string; title: string; intent: string; code: string; focus?: string[]; avoid?: string[]; verdicts?: Verdict[] };
+/** The saved URL that a message is about. A URL in the message is saved first. */
+export function targetFor(projectId: string, message: string, targetId: string): { target: Target | null; named: boolean } {
+  const found = urlIn(message);
+  const targets = listTargets(projectId);
+  if (found) {
+    const normalized = normalizeTarget(found);
+    return { target: targets.find((item) => item.originUrl === normalized.originUrl) ?? createTarget({ projectId, ...normalized }), named: true };
+  }
+  return { target: targets.find((item) => item.id === targetId) ?? targets[targets.length - 1] ?? null, named: false };
+}
+
+type Draft = { reply: string; title: string; intent: string; code: string; focus?: string[]; avoid?: string[]; about?: About[]; verdicts?: Verdict[] };
 
 const texts = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "").slice(0, 30) : [];
 
-const withLines = (draft: Draft): string => writeFocus(writeAvoid(draft.code, draft.avoid ?? []), draft.focus ?? []);
+const withLines = (draft: Draft): string => {
+  const names = checkNames(draft.code);
+  const about = (draft.about?.length ? draft.about : readAbout(draft.code)).filter((item) => names.includes(item.check));
+  return writeFocus(writeAvoid(writeAbout(draft.code, about), draft.avoid ?? []), draft.focus ?? []);
+};
 
 const TRIAL_TIME = "45s";
 
@@ -73,6 +91,7 @@ function parseModel(text: string): Draft | null {
           code: parsed.code,
           focus: texts(parsed.focus),
           avoid: texts(parsed.avoid),
+          about: parseAbout(parsed.about),
           verdicts: parseVerdicts(parsed.verdicts),
         };
       }
@@ -102,32 +121,50 @@ export async function chat(projectId: string, message: string, targetId = "", th
   }
 }
 
+// After this time the page may have changed, and it is inspected again.
+const FACTS_AGE = 15 * 60_000;
+
+/** Starts a plan with the answers of the person. They win over the model. */
+export async function startPlan(projectId: string, planId: string, raw: unknown, thorough: boolean): Promise<ChatResult> {
+  const found = getPlan(planId);
+  if (!found || found.plan.projectId !== projectId) throw new Error("Unknown plan");
+  const { plan, facts } = found;
+  if (plan.status !== "open") throw new Error("These questions were already answered");
+  const answers = parseAnswers(raw, plan);
+  const job = beginJob(projectId);
+  try {
+    updatePlan(planId, { status: "started", answers });
+    const target = listTargets(projectId).find((item) => item.id === plan.targetId);
+    if (!target) throw new Error("The URL of this request was deleted");
+    if (target.allowSubmit !== answers.allowSubmit) updateTarget(projectId, target.id, { allowSubmit: answers.allowSubmit });
+    const fresh = facts.inspectedVia === "chrome" && !facts.blocked && Date.now() - Date.parse(plan.createdAt) < FACTS_AGE;
+    return await answer(projectId, composeRequest(plan, answers), plan.targetId, thorough, job, { avoid: answers.avoid, facts: fresh ? facts : null });
+  } catch (error) {
+    updatePlan(planId, { status: "open" }); // the answers are kept for another try
+    throw error;
+  } finally {
+    job.end();
+  }
+}
+
 async function answer(
   projectId: string,
   message: string,
   targetId: string,
   thorough: boolean,
   job: ReturnType<typeof beginJob>,
+  plan: { avoid: string[]; facts: PageFacts | null } | null = null,
 ): Promise<ChatResult> {
   const project = getProject(projectId);
   if (!project) throw new Error("Project not found");
-  const trimmed = message.trim().slice(0, 4000);
+  const trimmed = message.trim().slice(0, plan ? 20_000 : 4000);
   if (!trimmed) throw new Error("Write a message first");
 
-  const found = urlIn(trimmed);
-  const normalized = found ? normalizeTarget(found) : null;
+  const about = plan ? { target: listTargets(projectId).find((item) => item.id === targetId) ?? null, named: true } : targetFor(projectId, trimmed, targetId);
+  let target = about.target;
   addMessage({ projectId, role: "user", content: trimmed });
 
-  let target: Target | null = null;
-  if (normalized) {
-    const existing = listTargets(projectId).find((item) => item.originUrl === normalized.originUrl);
-    target = existing ?? createTarget({ projectId, ...normalized });
-  } else {
-    const targets = listTargets(projectId);
-    target = targets.find((item) => item.id === targetId) ?? targets[targets.length - 1] ?? null;
-  }
-
-  if (!target || !wantsDraft(trimmed, Boolean(found))) {
+  if (!target || !wantsDraft(trimmed, about.named)) {
     const hint = target
       ? `This project already has ${target.originUrl}. Ask me to inspect it and propose properties.`
       : "Add a URL in the targets column, or paste one in the chat, and ask for properties.";
@@ -139,13 +176,8 @@ async function answer(
     return { script: null, target, llm: llmMode() };
   }
 
-  const facts = await inspectUrl(target.originUrl, {
-    headers: project.headers,
-    cookies: project.cookies,
-    headless: project.headless,
-    userAgentMode: project.userAgentMode,
-    userAgent: project.userAgent,
-  });
+  const never = plan?.avoid ?? [];
+  const facts = plan?.facts ?? (await inspectUrl(target.originUrl, project, (button) => never.includes(button) || forbidden(trimmed, button)));
   if (facts.inspectedVia !== "none" && !facts.blocked && facts.finalUrl !== target.finalUrl) {
     target = updateTarget(projectId, target.id, { finalUrl: facts.finalUrl }) ?? target;
   }
@@ -162,7 +194,7 @@ async function answer(
     reply: "",
     title: local.title,
     intent: local.intent,
-    code: writeFocus(local.code, focusFor(facts, trimmed)),
+    code: writeFocus(writeAvoid(local.code, never), focusFor(facts, trimmed)),
   };
   let note = "";
   const extra: string[] = [];
@@ -190,6 +222,7 @@ async function answer(
           url: target.originUrl,
           access: project,
           scope,
+          avoid: never,
           request: history,
           llm,
           signal: job.signal,
@@ -238,6 +271,8 @@ async function answer(
         note = `The model replied, but the spec was not usable (${problem}). Saved the local generator's spec instead.`;
         draft.reply = `${evidenceLine(facts)}\n\n${note}`;
       } else {
+        // What the person said holds, also when the model forgets it.
+        parsed.avoid = [...new Set([...never, ...(parsed.avoid ?? [])])];
         draft = { ...parsed, code: withLines(parsed) };
         review = { system, prompt: userPrompt, check, llm };
         draft.reply = `${evidenceLine(facts)}\n\n${parsed.reply}\n\nDrafted by ${llm.label}${llm.model ? ` (${llm.model})` : ""}.`;
@@ -253,7 +288,7 @@ async function answer(
   const problem = validateSpec(draft.code);
   if (problem) {
     review = null;
-    draft.code = local.code;
+    draft.code = writeAvoid(local.code, never);
     draft.title = local.title;
     draft.intent = local.intent;
     draft.reply = `${evidenceLine(facts)}\n\nThe draft failed a check (${problem}). Saved the local generator's spec instead.`;
@@ -305,6 +340,104 @@ async function answer(
   return { script, target, llm: mode };
 }
 
+/**
+ * Changes the script of a run as the person asks, with what that run showed.
+ * The result is a new script. Without a usable answer, nothing changes.
+ */
+export async function revise(projectId: string, runId: string, message: string): Promise<ChatResult> {
+  const job = beginJob(projectId);
+  try {
+    const project = getProject(projectId);
+    const run = getRun(runId);
+    const request = message.trim().slice(0, 4000);
+    if (!request) throw new Error("Say what should change");
+    if (!project || !run || run.projectId !== projectId) throw new Error("Unknown run");
+    const old = run.scriptId ? getScript(run.scriptId) : null;
+    if (!old) throw new Error("The script of this run was deleted, so it cannot be changed");
+    const target = listTargets(projectId).find((item) => item.id === run.targetId);
+    if (!target) throw new Error("The URL of this run was deleted, so the script cannot be tried");
+    const llm = currentLlm();
+    if (llm.mode === "stub") throw new Error("Changing a script needs a model. Add a provider under Settings.");
+    addMessage({ projectId, role: "user", content: request });
+
+    const scope = { pageOnly: target.pageOnly, allowSubmit: target.allowSubmit };
+    const skills = draftSkillPrompt(request, listSkillToggles());
+    const system = `${systemPrompt(scope)}\n\n${skills.text}`;
+    const before: Draft = { reply: "", title: old.title, intent: old.intent, code: old.code, focus: readFocus(old.code), avoid: readAvoid(old.code), about: readAbout(old.code) };
+    const say = (content: string, scriptId?: string) => addMessage({ projectId, role: "assistant", content, scriptId, skills: skills.used });
+    const failed = (reason: string): ChatResult => {
+      say(`The script was not changed, because ${reason}. "${old.title}" is still as it was.`);
+      return { script: null, target, llm: llm.mode };
+    };
+    try {
+      const facts = await inspectUrl(target.originUrl, project, (button) => before.avoid?.includes(button) || forbidden(request, button));
+      job.report("Changing the script. Waiting for the model.");
+      const prompt = [
+        `Target URL: ${target.originUrl}`,
+        `Scope: ${describeScope(scope)}`,
+        evidenceLine(facts),
+        fieldLines(facts),
+        `You are changing an existing spec. This is it:\n${old.code}`,
+        `What its last run showed:\n${reportPrompt({ run, violations: listViolations(run.id), steps: readSteps(run.id) }, request)}`,
+        `The change that the person wants: ${request}`,
+        "Make that change and keep everything else: the other checks, their names and their _tested companions, the typing, the focus and the avoid list. Never weaken another check to make it pass. If the old spec registers custom actions or its own clicks, it may keep those. Write the complete JSON spec now. In \"reply\", say what you changed.",
+      ].filter(Boolean).join("\n\n");
+      const check = (draft: Draft | null) =>
+        draft ? validateSpec(draft.code) ?? modelSpecProblem(draft.code, scope, old.code) : "the model did not return a spec";
+      let parsed = parseModel(await callModel(llm, system, prompt, LIMITS, job.signal));
+      let problem = check(parsed);
+      if (problem) {
+        parsed = parseModel(await callModel(llm, system, `${prompt}\n\nYour previous answer was refused: ${problem}. Write the complete JSON again without that problem.`, LIMITS, job.signal));
+        problem = check(parsed);
+      }
+      if (!parsed || problem) return failed(`the answer of the model was not usable (${problem})`);
+      const draft = keepFrom(before, parsed);
+      const script = createScript({
+        projectId,
+        title: `${old.title.replace(/ \(changed\)$/, "").slice(0, 70)} (changed)`,
+        intent: draft.intent || old.intent,
+        code: withLines(draft),
+        status: "proposed",
+        source: "agent",
+      });
+      let final = script;
+      let tried: string;
+      try {
+        const trial = await tryAndCorrect({ project, target, script, draft, review: { system, prompt, check, llm }, job });
+        final = trial.script;
+        tried = trial.report;
+      } catch (error) {
+        tried = `The trial run did not finish (${job.signal.aborted ? "you stopped it" : error instanceof Error ? error.message : "unknown reason"}).`;
+      }
+      const gone = removedChecks(checkNames(old.code), checkNames(final.code));
+      say(
+        [
+          parsed.reply,
+          gone.length ? `Checks of the old script that are gone or renamed: ${gone.join(", ")}.` : "",
+          tried,
+          `This is a new script. "${old.title}" is still as it was.`,
+        ].filter(Boolean).join("\n\n"),
+        final.id,
+      );
+      return { script: final, target, llm: llm.mode };
+    } catch (error) {
+      return failed(job.signal.aborted ? "you stopped it" : `of a problem: ${error instanceof Error ? error.message : "unknown reason"}`);
+    }
+  } finally {
+    job.end();
+  }
+}
+
+/** The next version of a draft keeps what the model left out. The avoid list only grows. */
+function keepFrom(old: Draft, next: Draft): Draft {
+  return {
+    ...next,
+    focus: next.focus?.length ? next.focus : old.focus,
+    avoid: [...new Set([...(old.avoid ?? []), ...(next.avoid ?? [])])],
+    about: [...(next.about ?? []), ...(old.about ?? []).filter((item) => !next.about?.some((other) => other.check === item.check))],
+  };
+}
+
 /** A trial run, one correction by the model, and a second run to see if it helped. */
 async function tryAndCorrect(input: {
   project: Project;
@@ -331,11 +464,7 @@ async function tryAndCorrect(input: {
   }
   const problem = corrected && !corrected.focus?.length ? review.check({ ...corrected, focus: draft.focus }) : review.check(corrected);
   if (!corrected || problem) return { script, report: report({ note: `The correction was not usable (${problem}), so this is the first version.` }) };
-  const code = withLines({
-    ...corrected,
-    focus: corrected.focus?.length ? corrected.focus : draft.focus,
-    avoid: [...new Set([...(draft.avoid ?? []), ...(corrected.avoid ?? [])])],
-  });
+  const code = withLines(keepFrom(draft, corrected));
   const verdicts = corrected.verdicts ?? [];
   if (code === script.code) return { script, report: report({ verdicts }) };
 
@@ -355,43 +484,4 @@ async function tryAndCorrect(input: {
     script: next,
     report: trialReport({ first, last, corrected: true, verdicts, removed: removedChecks(checkNames(script.code), checkNames(code)), note: "" }),
   };
-}
-
-export async function explainRun(runId: string): Promise<{ content: string; skills: string[] }> {
-  const run = getRun(runId);
-  if (!run) throw new Error("Unknown run");
-  const violations = listViolations(runId);
-  const skills = investigateSkillPrompt(listSkillToggles());
-  const brief = [
-    `Run ${run.id} ${run.mode} ${run.status} exit ${run.exitCode ?? "unknown"}.`,
-    run.summary,
-    run.originUrl,
-    violations.map((item) => `${item.propertySlug} at state ${item.stateIndex}: ${item.message}`).join("\n") || "No parsed violations.",
-    run.log.slice(-2000),
-  ].join("\n");
-  let content: string;
-  const llm = currentLlm();
-  if (llm.mode === "stub") {
-    content = [
-      skills.used.length
-        ? "No model is configured, so this is a short reading of the run rather than the investigating skill applied by a model."
-        : skills.text,
-      brief,
-      skills.used.length ? `Skills used: ${skills.used.join(", ")} (not sent to a model).` : "Skills used: none.",
-    ].join("\n\n");
-  } else {
-    try {
-      const answer = await callModel(
-        llm,
-        `Explain a Bombadil run for the person who owns the site. ${skills.text}`,
-        brief,
-      );
-      content = `${answer}\n\nSkills used: ${skills.used.join(", ") || "none"}.`;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "model request failed";
-      content = `The model request failed (${reason}).\n\n${brief}\n\nSkills used: ${skills.used.join(", ") || "none"}.`;
-    }
-  }
-  addMessage({ projectId: run.projectId, role: "assistant", content, skills: skills.used });
-  return { content, skills: skills.used };
 }

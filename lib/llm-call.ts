@@ -8,6 +8,10 @@
  */
 export type LlmEndpoint = { mode: string; label: string; model: string; apiKey: string; baseUrl: string };
 
+export type ModelImage = { type: string; base64: string };
+/** What the user says: text, with images for models that can see them. */
+export type UserTurn = string | { text: string; images: ModelImage[] };
+
 export type CallLimits = { idleMs: number; totalMs: number; retries: number; backoffMs: number };
 
 export const LIMITS: CallLimits = { idleMs: 180_000, totalMs: 900_000, retries: 2, backoffMs: 3_000 };
@@ -34,18 +38,24 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function callModel(
   endpoint: LlmEndpoint,
   system: string,
-  user: string,
+  user: UserTurn,
   limits: CallLimits = LIMITS,
   signal?: AbortSignal,
 ): Promise<string> {
   let maxTokens = MAX_TOKENS;
+  // Anthropic and OpenAI models take images. Of another endpoint, nobody knows.
+  let turn: UserTurn = typeof user !== "string" && endpoint.mode === "compatible" ? user.text : user;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await callOnce(endpoint, system, user, maxTokens, limits, signal);
+      return await callOnce(endpoint, system, turn, maxTokens, limits, signal);
     } catch (error) {
       if (!(error instanceof ModelError)) throw error;
       if (error.status === 400 && /max_tokens/.test(error.message) && maxTokens !== FALLBACK_MAX_TOKENS) {
         maxTokens = FALLBACK_MAX_TOKENS; // an older model with a lower limit
+        continue;
+      }
+      if (error.status === 400 && typeof turn !== "string" && turn.images.length) {
+        turn = turn.text; // a model that cannot look at images
         continue;
       }
       if (!error.retryable || attempt >= limits.retries) throw error;
@@ -57,7 +67,7 @@ export async function callModel(
 async function callOnce(
   endpoint: LlmEndpoint,
   system: string,
-  user: string,
+  user: UserTurn,
   maxTokens: number,
   limits: CallLimits,
   signal?: AbortSignal,
@@ -93,13 +103,13 @@ async function callOnce(
       },
       body: JSON.stringify(
         anthropic
-          ? { model: endpoint.model, max_tokens: maxTokens, stream: true, system, messages: [{ role: "user", content: user }] }
+          ? { model: endpoint.model, max_tokens: maxTokens, stream: true, system, messages: [{ role: "user", content: anthropicContent(user) }] }
           : {
               model: endpoint.model,
               temperature: 0.2,
               stream: true,
               ...(endpoint.mode === "openai" ? { response_format: { type: "json_object" } } : {}),
-              messages: [{ role: "system", content: system }, { role: "user", content: user }],
+              messages: [{ role: "system", content: system }, { role: "user", content: openAiContent(user) }],
             },
       ),
     });
@@ -146,6 +156,22 @@ async function callOnce(
 }
 
 type Json = any;
+function anthropicContent(user: UserTurn): unknown {
+  if (typeof user === "string" || !user.images.length) return typeof user === "string" ? user : user.text;
+  return [
+    ...user.images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.type, data: image.base64 } })),
+    { type: "text", text: user.text },
+  ];
+}
+
+function openAiContent(user: UserTurn): unknown {
+  if (typeof user === "string" || !user.images.length) return typeof user === "string" ? user : user.text;
+  return [
+    ...user.images.map((image) => ({ type: "image_url", image_url: { url: `data:${image.type};base64,${image.base64}` } })),
+    { type: "text", text: user.text },
+  ];
+}
+
 type Answer = { text: string; cutOff: boolean };
 
 function explain(name: string, status: number, type: string, detail: string): ModelError {

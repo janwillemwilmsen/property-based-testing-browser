@@ -9,6 +9,7 @@ import { readChromeVersion, resolveUserAgent } from "./ua";
 import { CdpPage, listTargets, pickPage } from "./cdp";
 import { getRun, updateRun, replaceViolations } from "./db";
 import { companionLogFilter, isCompanion, summarizeChecks, summaryText } from "./results";
+import type { RunStep } from "./steps";
 import { readTrace } from "./trace";
 import { hostOf } from "./urls";
 import { timeLimitMs } from "./validate";
@@ -48,6 +49,27 @@ export function framePath(runId: string): string {
 
 export function shotsDir(runId: string): string {
   return path.join(runDir(runId), "shots");
+}
+
+function stepsPath(runId: string): string {
+  return path.join(runDir(runId), "steps.json");
+}
+
+/** Every step of a finished run, or [] for a run from before this existed. */
+export function readSteps(runId: string): RunStep[] {
+  try {
+    return JSON.parse(fs.readFileSync(stepsPath(runId), "utf8")) as RunStep[];
+  } catch {
+    return [];
+  }
+}
+
+/** The name of the screenshot of a state, or "". */
+export function shotFile(runId: string, state: number): string {
+  for (const type of ["png", "jpeg", "jpg", "webp"]) {
+    if (fs.existsSync(path.join(shotsDir(runId), `${state}.${type}`))) return `${state}.${type}`;
+  }
+  return "";
 }
 
 function specPath(runId: string): string {
@@ -307,6 +329,9 @@ async function execute(runId: string, reproduceFrom: string | null): Promise<voi
     const parsed = readTrace(output, shotsDir(runId));
     if (parsed.error) appendLog(runId, active, `\nTrace readout: ${parsed.error}\n`);
     if (parsed.states.length) results = { checks: summarizeChecks(run.specSnapshot, parsed.states), skipped: parsed.skipped };
+    if (parsed.steps.length) fs.writeFileSync(stepsPath(runId), JSON.stringify(parsed.steps));
+    const said = new Map(parsed.steps.map((step) => [step.index, step.action]));
+    for (const state of parsed.states) state.action = said.get(state.index) ?? state.action;
     for (const state of parsed.states) state.violations = state.violations.filter((item) => !isCompanion(item.property));
     // Companions make Bombadil exit with 2 even when every check passed.
     if (exitCode === 2 && results && !results.checks.some((check) => check.status === "failed")) exitCode = 0;

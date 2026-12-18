@@ -1,5 +1,5 @@
 import { publicAccess, normalizeAccess, redactStoredAccess } from "@/lib/access";
-import { deleteProject, getProject, listMessages, listRuns, listScripts, listTargets, updateProjectAccess } from "@/lib/db";
+import { deleteProject, getProject, listMessages, listRuns, listScripts, listTargets, openPlan, updateProjectAccess } from "@/lib/db";
 import { chromePath } from "@/lib/chrome";
 import { readChromeVersion, resolveUserAgent } from "@/lib/ua";
 import { isId } from "@/lib/validate";
@@ -40,6 +40,7 @@ export async function GET(_request: Request, ctx: Ctx): Promise<Response> {
     scripts: listScripts(id),
     messages: listMessages(id),
     runs: listRuns(id).slice(0, 20).map(redactStoredAccess),
+    plan: openPlan(id),
   });
 }
 

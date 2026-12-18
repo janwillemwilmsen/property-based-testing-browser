@@ -136,5 +136,6 @@ export const pageStateExpression = `(() => {
     dialogs: [...new Set(open.map((el) => clean((el.querySelector("h1, h2, h3") || el).innerText, 80)))],
     fields: fields.filter((field) => field.visible),
     buttons: [...new Set(controls.filter(([el]) => el.localName === "button" && shown(el)).map(([el]) => textOf(el)).filter(Boolean))],
+    submits: controls.filter(([el]) => isSubmit(el) && shown(el)).map(([el]) => textOf(el)),
   };
 })()`;

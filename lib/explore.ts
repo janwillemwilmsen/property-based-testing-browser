@@ -33,6 +33,7 @@ HOW TO EXPLORE
 - First get past a cookie wall by refusing. Then go to the part the person asks about, and stay there.
 - For every field: an ordinary value, an empty value after a filled one, and values around and over its limits (0, negative, too long, letters in a number, spaces). Compare what the field's state says with what a visitor can see: a value that is refused without a message is a finding.
 - Open every dialog. Try to go on with nothing filled in. Then complete it, and see what it changes on the page.
+- The request can end with answers and details of the person. Try the values they give, see if the messages they name appear, and note which of their IDs or selectors you do not see.
 - Switch checkboxes and options on and off, and see which fields come and go.
 - Several values for one field fit in one answer. Do not repeat what you already know.
 - You have ${MAX_STEPS} steps in total. Set "done" to true with no steps when you know enough.
@@ -53,7 +54,7 @@ async function observe(page: CdpPage): Promise<Observation> {
 type Prepared = { problem: string; x: number; y: number; submits: boolean; leaves: boolean; risky: boolean; kind: string };
 
 /** Does one step the way a visitor would. Returns why it was not done, or "". */
-async function perform(page: CdpPage, step: Step, scope: Scope, url: string): Promise<string> {
+async function perform(page: CdpPage, step: Step, scope: Scope, url: string, avoided: boolean): Promise<string> {
   if (step.do === "wait") {
     await sleep(2_000);
     return "";
@@ -67,6 +68,7 @@ async function perform(page: CdpPage, step: Step, scope: Scope, url: string): Pr
   if (!target) return "it could not be used";
   if (target.problem || !("x" in target)) return target.problem;
   if (step.do === "click") {
+    if (avoided) return "refused by the app: the person does not want this button to be clicked";
     if (target.risky) return "refused by the app: the button sounds like it buys, sends, deletes or accepts something";
     if (target.leaves && scope.pageOnly) return "refused by the app: it is a link to another page";
     if (target.submits && !scope.allowSubmit) return "refused by the app: it submits a form, and that is switched off for this URL";
@@ -91,6 +93,8 @@ export async function explore(input: {
   url: string;
   access: AccessSettings;
   scope: Scope;
+  /** Buttons that must not be clicked. */
+  avoid: string[];
   request: string;
   llm: LlmEndpoint;
   signal: AbortSignal;
@@ -100,6 +104,10 @@ export async function explore(input: {
   const log: string[] = [];
   const result: Exploration = { log: "", steps: 0, turns: 0, note: "" };
   const started = Date.now();
+  const plain = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+  const leave = input.avoid.map(plain);
+  const avoids = (step: Step, seen: Observation) =>
+    step.do === "click" && leave.includes(plain(seen.elements.find((item) => item.n === step.n)?.text ?? ""));
   await withPage(url, input.access, async (page) => {
     await page.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
     await openPage(page, url);
@@ -138,7 +146,7 @@ export async function explore(input: {
         let problem = "";
         let after: Observation | null = null;
         try {
-          problem = await perform(page, step, scope, url);
+          problem = await perform(page, step, scope, url, avoids(step, seen));
           if (!problem) {
             await sleep(300);
             await settle(page, 2_500);
